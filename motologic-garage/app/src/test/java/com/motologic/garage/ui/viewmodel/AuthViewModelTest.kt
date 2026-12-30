@@ -10,6 +10,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -118,5 +120,43 @@ class AuthViewModelTest {
         assertEquals("B 4192 KMR", PlateNumberFormatter.format("b  4192kmr"))
         assertEquals("D 123 A", PlateNumberFormatter.format("d-123-a"))
         assertEquals("AB 2050 GG", PlateNumberFormatter.format("  ab 2050 gg "))
+    }
+
+    @Test
+    fun `updatePassword validates length confirmation match and succeeds cleanly`() = runTest {
+        val repo = FakeAuthRepository(
+            initialEvent = AuthSessionEvent.Authenticated(
+                AuthUser(id = "u-1", email = "rider@motologic.id")
+            )
+        )
+        val vm = AuthViewModel(repo)
+        advanceUntilIdle()
+
+        // Terlalu pendek
+        vm.updatePassword("12345", "12345")
+        assertTrue(requireNotNull(vm.passwordUpdateState.value.errorMessage).contains("minimal 6 karakter"))
+        assertEquals(0, repo.updatePasswordCalls)
+
+        // Konfirmasi tidak cocok
+        vm.updatePassword("rahasia123", "rahasia999")
+        assertTrue(requireNotNull(vm.passwordUpdateState.value.errorMessage).contains("tidak cocok"))
+        assertEquals(0, repo.updatePasswordCalls)
+
+        // Gagal jaringan -> pesan ramah
+        repo.updatePasswordError = UnknownHostException("offline")
+        vm.updatePassword("rahasia123", "rahasia123")
+        advanceUntilIdle()
+        assertFalse(vm.passwordUpdateState.value.isUpdating)
+        assertNull(vm.passwordUpdateState.value.successMessage)
+        assertTrue(requireNotNull(vm.passwordUpdateState.value.errorMessage).contains("Periksa koneksi internet"))
+
+        // Sukses
+        repo.updatePasswordError = null
+        vm.updatePassword("rahasiaBaru99", "rahasiaBaru99")
+        advanceUntilIdle()
+        assertFalse(vm.passwordUpdateState.value.isUpdating)
+        assertNull(vm.passwordUpdateState.value.errorMessage)
+        assertEquals("Kata sandi berhasil diperbarui", vm.passwordUpdateState.value.successMessage)
+        assertEquals("rahasiaBaru99", repo.lastUpdatedPassword)
     }
 }

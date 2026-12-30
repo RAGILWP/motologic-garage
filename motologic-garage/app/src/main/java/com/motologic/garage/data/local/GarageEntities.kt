@@ -93,6 +93,11 @@ data class ServiceRecordEntity(
     val source: String,
     @ColumnInfo(name = "external_transaction_id")
     val externalTransactionId: String?,
+    val complaint: String? = null,
+    @ColumnInfo(name = "mechanic_notes")
+    val mechanicNotes: String? = null,
+    @ColumnInfo(name = "mechanic_name")
+    val mechanicName: String? = null,
 )
 
 // --- Mapper Ekstensi Entity <-> Domain Model ---
@@ -154,6 +159,9 @@ fun ServiceRecord.toEntity(): ServiceRecordEntity = ServiceRecordEntity(
     notes = notes,
     source = source.dbValue,
     externalTransactionId = externalTransactionId,
+    complaint = complaint,
+    mechanicNotes = mechanicNotes,
+    mechanicName = mechanicName,
 )
 
 fun ServiceRecordEntity.toDomain(): ServiceRecord = ServiceRecord(
@@ -168,4 +176,7 @@ fun ServiceRecordEntity.toDomain(): ServiceRecord = ServiceRecord(
     notes = notes,
     source = ServiceRecordSource.fromDbValue(source),
     externalTransactionId = externalTransactionId,
+    complaint = complaint,
+    mechanicNotes = mechanicNotes,
+    mechanicName = mechanicName,
 )

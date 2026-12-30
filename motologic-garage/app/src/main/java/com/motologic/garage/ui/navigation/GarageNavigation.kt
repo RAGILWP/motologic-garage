@@ -70,6 +70,7 @@ fun GarageRootNavHost(
 ) {
     val navController = rememberNavController()
     val authState by authViewModel.uiState.collectAsStateWithLifecycle()
+    val passwordUpdateState by authViewModel.passwordUpdateState.collectAsStateWithLifecycle()
     val garageState by garageViewModel.uiState.collectAsStateWithLifecycle()
 
     val authenticatedUser = (authState as? AuthUiState.Authenticated)?.user
@@ -169,7 +170,11 @@ fun GarageRootNavHost(
                 viewModel = garageViewModel,
                 userDisplayName = authed?.user?.displayName ?: "Pemilik Motor",
                 userEmail = authed?.user?.email.orEmpty(),
+                userPhone = authed?.user?.phone,
+                passwordUpdateState = passwordUpdateState,
                 isLoggingOut = authed?.isLoggingOut ?: false,
+                onUpdatePassword = authViewModel::updatePassword,
+                onClearPasswordStatus = authViewModel::clearPasswordUpdateStatus,
                 onLogoutClick = {
                     garageViewModel.resetForLogout()
                     authViewModel.logout()

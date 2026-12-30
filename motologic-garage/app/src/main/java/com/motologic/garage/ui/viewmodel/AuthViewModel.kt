@@ -33,6 +33,12 @@ sealed interface AuthUiState {
     ) : AuthUiState
 }
 
+data class PasswordUpdateUiState(
+    val isUpdating: Boolean = false,
+    val errorMessage: String? = null,
+    val successMessage: String? = null,
+)
+
 class AuthViewModel(
     private val repository: AuthRepository,
 ) : ViewModel() {
@@ -40,8 +46,12 @@ class AuthViewModel(
     private val _uiState = MutableStateFlow<AuthUiState>(AuthUiState.Loading)
     val uiState: StateFlow<AuthUiState> = _uiState.asStateFlow()
 
+    private val _passwordUpdateState = MutableStateFlow(PasswordUpdateUiState())
+    val passwordUpdateState: StateFlow<PasswordUpdateUiState> = _passwordUpdateState.asStateFlow()
+
     private var authJob: Job? = null
     private var logoutJob: Job? = null
+    private var passwordJob: Job? = null
 
     init {
         observeAutoLoginSession()
@@ -224,10 +234,61 @@ class AuthViewModel(
         }
     }
 
+    fun clearPasswordUpdateStatus() {
+        _passwordUpdateState.value = PasswordUpdateUiState()
+    }
+
+    fun updatePassword(newPassword: String, confirmPassword: String) {
+        if (passwordJob?.isActive == true) return
+
+        val validationError = validatePasswordChange(newPassword, confirmPassword)
+        if (validationError != null) {
+            _passwordUpdateState.value = PasswordUpdateUiState(
+                isUpdating = false,
+                errorMessage = validationError,
+                successMessage = null,
+            )
+            return
+        }
+
+        if (!repository.isConfigured) {
+            _passwordUpdateState.value = PasswordUpdateUiState(
+                isUpdating = false,
+                errorMessage = "Konfigurasi Supabase belum tersedia.",
+            )
+            return
+        }
+
+        _passwordUpdateState.value = PasswordUpdateUiState(isUpdating = true)
+        passwordJob = viewModelScope.launch {
+            val result = repository.updatePassword(newPassword)
+            if (result.isSuccess) {
+                _passwordUpdateState.value = PasswordUpdateUiState(
+                    isUpdating = false,
+                    errorMessage = null,
+                    successMessage = "Kata sandi berhasil diperbarui",
+                )
+            } else {
+                val err = result.exceptionOrNull()
+                _passwordUpdateState.value = PasswordUpdateUiState(
+                    isUpdating = false,
+                    errorMessage = ErrorMessageMapper.map(
+                        error = err ?: IllegalStateException("Gagal memperbarui kata sandi."),
+                        fallback = "Gagal memperbarui kata sandi. Silakan coba lagi.",
+                    ),
+                    successMessage = null,
+                )
+            }
+        }
+    }
+
     fun logout() {
         if (logoutJob?.isActive == true) return
         authJob?.cancel()
         authJob = null
+        passwordJob?.cancel()
+        passwordJob = null
+        _passwordUpdateState.value = PasswordUpdateUiState()
 
         val current = _uiState.value
         if (current is AuthUiState.Authenticated) {
@@ -243,6 +304,13 @@ class AuthViewModel(
     companion object {
         private val EMAIL_REGEX = Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
         private val PHONE_REGEX = Regex("^[0-9+\\-\\s]{8,20}$")
+
+        fun validatePasswordChange(newPassword: String, confirmPassword: String): String? = when {
+            newPassword.isBlank() -> "Kata sandi baru wajib diisi."
+            newPassword.length < 6 -> "Kata sandi minimal 6 karakter."
+            newPassword != confirmPassword -> "Konfirmasi kata sandi tidak cocok."
+            else -> null
+        }
 
         fun validateLoginInput(email: String, password: String): String? = when {
             email.isBlank() -> "Email wajib diisi."

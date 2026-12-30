@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,8 +35,11 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.EventRepeat
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.TwoWheeler
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -64,6 +68,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -75,14 +80,21 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.motologic.garage.data.local.VehiclePhotoStorage
 import com.motologic.garage.data.model.ActiveBooking
 import com.motologic.garage.data.model.ComponentHealthReport
 import com.motologic.garage.data.model.ComponentHealthStatus
+import com.motologic.garage.data.model.SparePartPriority
+import com.motologic.garage.data.model.SparePartRecommendation
 import com.motologic.garage.data.model.Vehicle
 import com.motologic.garage.data.model.VehicleBodyType
+import com.motologic.garage.data.model.WorkshopServiceRecommendation
+import com.motologic.garage.domain.BookingRecommendationEngine
+import com.motologic.garage.domain.MotorcycleBodyType
+import com.motologic.garage.domain.detectMotorcycleBodyType
 import com.motologic.garage.ui.components.MotorcycleHealthMap
 import com.motologic.garage.ui.theme.Dimens
 import com.motologic.garage.ui.theme.GarageThemeDefaults
@@ -126,7 +138,15 @@ fun VehicleDashboardScreen(
     onResetProviderChange: (String) -> Unit,
     onResetNotesChange: (String) -> Unit,
     onConfirmResetService: () -> Unit,
+    onOpenEditComponent: (String) -> Unit = {},
+    onCloseEditComponent: () -> Unit = {},
+    onEditComponentNameChange: (String) -> Unit = {},
+    onEditComponentIntervalKmChange: (String) -> Unit = {},
+    onEditComponentLastServiceKmChange: (String) -> Unit = {},
+    onSubmitEditComponent: () -> Unit = {},
     onCancelActiveBooking: () -> Unit,
+    onBookFromRecommendation: (WorkshopServiceRecommendation) -> Unit = {},
+    onCheckSparePartInWorkshops: (String?) -> Unit = {},
     onPhotoSavedFeedback: (String) -> Unit,
     onPhotoErrorFeedback: (String) -> Unit,
     onDismissFeedback: () -> Unit,
@@ -137,7 +157,9 @@ fun VehicleDashboardScreen(
     val semanticColors = GarageThemeDefaults.colors
     val selectedVehicle = uiState.selectedVehicle
     val componentReports = uiState.componentReports
+    val sparePartRecommendations = uiState.sparePartRecommendations
     val activeBooking = uiState.activeBookingForSelectedVehicle
+    val activeRecommendation = uiState.activeWorkshopRecommendation
 
     // State lokal untuk alur kamera + preview foto motor aktif
     var photoVersion by remember { mutableIntStateOf(0) }
@@ -145,6 +167,9 @@ fun VehicleDashboardScreen(
     var pendingCaptureFile by remember { mutableStateOf<File?>(null) }
     var pendingCaptureVehicleId by remember { mutableStateOf<String?>(null) }
     var pendingCaptureVehicleName by remember { mutableStateOf<String?>(null) }
+    var manualBodyTypeOverride by rememberSaveable(selectedVehicle?.id) {
+        mutableStateOf<MotorcycleBodyType?>(null)
+    }
 
     LaunchedEffect(selectedVehicle?.id, photoVersion) {
         val vehicleId = selectedVehicle?.id
@@ -331,6 +356,17 @@ fun VehicleDashboardScreen(
             }
         }
 
+        // Kartu Pengingat Rekomendasi Servis dari Mekanik
+        if (selectedVehicle != null && activeRecommendation != null && activeRecommendation.hasContent) {
+            item(key = "mechanic_recommendation_${activeRecommendation.workOrderId}") {
+                MechanicRecommendationCard(
+                    vehicle = selectedVehicle,
+                    recommendation = activeRecommendation,
+                    onBookClick = { onBookFromRecommendation(activeRecommendation) },
+                )
+            }
+        }
+
         // Kartu Odometer Saat Ini + Tombol Cepat Update KM & Foto Motor
         if (selectedVehicle != null) {
             item(key = "odometer_${selectedVehicle.id}") {
@@ -343,13 +379,29 @@ fun VehicleDashboardScreen(
                 )
             }
 
-            // Visual Peta Kesehatan Motor
+            // Visual Peta Kesehatan Motor (Blueprint 2.5D — deteksi otomatis + pemilih manual)
             item(key = "health_map_${selectedVehicle.id}") {
+                val activeBlueprintType = manualBodyTypeOverride
+                    ?: detectMotorcycleBodyType(selectedVehicle.brand, selectedVehicle.model)
                 MotorcycleHealthMap(
-                    bodyType = selectedVehicle.bodyType,
+                    bodyType = activeBlueprintType,
                     componentReports = componentReports,
                     onHotspotClick = { report -> onOpenComponentDetail(report.component.id) },
+                    onBodyTypeSelected = { chosen -> manualBodyTypeOverride = chosen },
                 )
+            }
+
+            // Rekomendasi Spare Part Otomatis sesuai tipe motor & KM aktif
+            if (sparePartRecommendations.isNotEmpty()) {
+                item(key = "spare_part_recs_${selectedVehicle.id}") {
+                    SparePartRecommendationSection(
+                        vehicle = selectedVehicle,
+                        bodyTypeLabel = uiState.activeVehicleBodyTypeLabel,
+                        recommendations = sparePartRecommendations,
+                        onCheckAllInWorkshops = { onCheckSparePartInWorkshops(null) },
+                        onPartClick = { rec -> onCheckSparePartInWorkshops(rec.category) },
+                    )
+                }
             }
         }
 
@@ -377,6 +429,7 @@ fun VehicleDashboardScreen(
             ComponentHealthCard(
                 report = report,
                 onClick = { onOpenComponentDetail(report.component.id) },
+                onEditClick = { onOpenEditComponent(report.component.id) },
             )
         }
     }
@@ -401,10 +454,29 @@ fun VehicleDashboardScreen(
                 onCostChange = onResetCostChange,
                 onProviderChange = onResetProviderChange,
                 onNotesChange = onResetNotesChange,
+                onEditComponentClick = { onOpenEditComponent(selectedReport.component.id) },
                 onConfirmReset = onConfirmResetService,
                 onClose = onCloseComponentDetail,
             )
         }
+    }
+
+    // Dialog: Edit Komponen (Nama, Interval KM, KM Servis Terakhir)
+    val editingComp = uiState.editingComponent
+    if (editingComp != null) {
+        EditComponentDialog(
+            originalName = editingComp.name,
+            nameInput = uiState.editComponentName,
+            intervalKmInput = uiState.editComponentIntervalKm,
+            lastServiceKmInput = uiState.editComponentLastServiceKm,
+            errorMessage = uiState.editComponentError,
+            isSubmitting = uiState.isSubmittingAction,
+            onNameChange = onEditComponentNameChange,
+            onIntervalKmChange = onEditComponentIntervalKmChange,
+            onLastServiceKmChange = onEditComponentLastServiceKmChange,
+            onConfirm = onSubmitEditComponent,
+            onDismiss = onCloseEditComponent,
+        )
     }
 
     // Bottom Sheet: Tambah Motor
@@ -516,6 +588,14 @@ private fun ActiveBookingBanner(
                     fontWeight = FontWeight.Bold,
                     color = semanticColors.onWarningContainer,
                 )
+                booking.displayScheduledSlot?.let { slot ->
+                    Text(
+                        text = "Jadwal: $slot",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = semanticColors.onWarningContainer,
+                    )
+                }
                 Text(
                     text = booking.serviceSummary,
                     style = MaterialTheme.typography.bodySmall,
@@ -528,6 +608,317 @@ private fun ActiveBookingBanner(
                     text = "Batal",
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.error,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun MechanicRecommendationCard(
+    vehicle: Vehicle,
+    recommendation: WorkshopServiceRecommendation,
+    onBookClick: () -> Unit,
+) {
+    val semanticColors = GarageThemeDefaults.colors
+    val isApproaching = BookingRecommendationEngine.isMechanicRecommendationDueOrApproaching(
+        recommendation = recommendation,
+        currentOdometerKm = vehicle.odometerKm,
+    )
+    val kmCountdown = BookingRecommendationEngine.formatKmCountdown(
+        currentOdometerKm = vehicle.odometerKm,
+        targetKm = recommendation.nextServiceKm,
+    )
+    val dateCountdown = BookingRecommendationEngine.formatDateCountdown(
+        targetIsoDate = recommendation.nextServiceDate,
+    )
+    val sourceLine = listOfNotNull(
+        recommendation.workshopName?.takeIf { it.isNotBlank() } ?: "Bengkel Mitra MotoLogic",
+        recommendation.mechanicName?.takeIf { it.isNotBlank() }?.let { "Mekanik: $it" },
+    ).joinToString(" • ")
+
+    val cardContainer = if (isApproaching) {
+        semanticColors.warningContainer
+    } else {
+        MaterialTheme.colorScheme.secondaryContainer
+    }
+    val cardOnContainer = if (isApproaching) {
+        semanticColors.onWarningContainer
+    } else {
+        MaterialTheme.colorScheme.onSecondaryContainer
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(Dimens.radiusLg),
+        colors = CardDefaults.cardColors(containerColor = cardContainer),
+        border = BorderStroke(
+            Dimens.borderThin,
+            if (isApproaching) semanticColors.warning.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
+        ),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(Dimens.md),
+            verticalArrangement = Arrangement.spacedBy(Dimens.sm),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Dimens.xs),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.EventRepeat,
+                    contentDescription = null,
+                    tint = cardOnContainer,
+                    modifier = Modifier.size(Dimens.iconSm),
+                )
+                Text(
+                    text = "REKOMENDASI SERVIS DARI MEKANIK",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Black,
+                    color = cardOnContainer,
+                )
+            }
+
+            Text(
+                text = recommendation.nextServiceNote?.takeIf { it.isNotBlank() }
+                    ?: "Jadwal servis lanjutan dari bengkel",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = cardOnContainer,
+            )
+
+            Text(
+                text = sourceLine,
+                style = MaterialTheme.typography.bodySmall,
+                color = cardOnContainer.copy(alpha = 0.85f),
+            )
+
+            Column(verticalArrangement = Arrangement.spacedBy(Dimens.xxs)) {
+                if (kmCountdown != null) {
+                    val targetLabel = recommendation.nextServiceKm?.let { " (target ${formatKm(it)})" }.orEmpty()
+                    Text(
+                        text = "• $kmCountdown$targetLabel",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = cardOnContainer,
+                    )
+                }
+                if (dateCountdown != null) {
+                    Text(
+                        text = "• $dateCountdown",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = cardOnContainer,
+                    )
+                }
+                val estPrice = recommendation.nextServiceEstimatedPrice
+                if (estPrice != null && estPrice > 0L) {
+                    Text(
+                        text = "• Estimasi biaya dari bengkel: Rp ${kmFormat.format(estPrice)}",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = cardOnContainer,
+                    )
+                }
+            }
+
+            Button(
+                onClick = onBookClick,
+                shape = RoundedCornerShape(Dimens.radiusMd),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = Dimens.minTouchTarget),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.Build,
+                    contentDescription = null,
+                    modifier = Modifier.size(Dimens.iconSm),
+                )
+                Spacer(modifier = Modifier.width(Dimens.xs))
+                Text("Booking Servis", fontWeight = FontWeight.Bold)
+            }
+        }
+    }
+}
+
+@Composable
+private fun SparePartRecommendationSection(
+    vehicle: Vehicle,
+    bodyTypeLabel: String,
+    recommendations: List<SparePartRecommendation>,
+    onCheckAllInWorkshops: () -> Unit,
+    onPartClick: (SparePartRecommendation) -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(Dimens.sm),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Rekomendasi Spare Part untuk ${vehicle.fullName} ($bodyTypeLabel)",
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold,
+                )
+                Text(
+                    text = "Otomatis disesuaikan dengan tipe motor & odometer ${formatKm(vehicle.odometerKm)}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            Spacer(modifier = Modifier.width(Dimens.xs))
+
+            TextButton(onClick = onCheckAllInWorkshops) {
+                Icon(
+                    imageVector = Icons.Filled.Storefront,
+                    contentDescription = null,
+                    modifier = Modifier.size(Dimens.iconSm),
+                )
+                Spacer(modifier = Modifier.width(Dimens.xs))
+                Text("Cek di Bengkel", fontWeight = FontWeight.Bold)
+            }
+        }
+
+        LazyRow(
+            horizontalArrangement = Arrangement.spacedBy(Dimens.smMd),
+            contentPadding = PaddingValues(end = Dimens.xs),
+        ) {
+            items(
+                items = recommendations,
+                key = { it.id },
+            ) { rec ->
+                SparePartRecommendationCard(
+                    recommendation = rec,
+                    onClick = { onPartClick(rec) },
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SparePartRecommendationCard(
+    recommendation: SparePartRecommendation,
+    onClick: () -> Unit,
+) {
+    val semanticColors = GarageThemeDefaults.colors
+    val isPriority = recommendation.priority == SparePartPriority.PRIORITY
+    val priorityBg = if (isPriority) {
+        MaterialTheme.colorScheme.errorContainer
+    } else {
+        semanticColors.successContainer
+    }
+    val priorityText = if (isPriority) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        semanticColors.onSuccessContainer
+    }
+
+    Card(
+        modifier = Modifier
+            .width(244.dp)
+            .clip(RoundedCornerShape(Dimens.radiusLg))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(Dimens.radiusLg),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
+        border = BorderStroke(
+            Dimens.borderThin,
+            if (isPriority) {
+                MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            },
+        ),
+        elevation = CardDefaults.cardElevation(defaultElevation = Dimens.elevationSm),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(Dimens.smMd),
+            verticalArrangement = Arrangement.spacedBy(Dimens.sm),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Surface(
+                    color = MaterialTheme.colorScheme.secondaryContainer,
+                    shape = RoundedCornerShape(Dimens.radiusXs),
+                ) {
+                    Text(
+                        text = recommendation.category,
+                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = Dimens.sm, vertical = Dimens.xxs),
+                    )
+                }
+
+                Surface(
+                    color = priorityBg,
+                    shape = RoundedCornerShape(50),
+                ) {
+                    Text(
+                        text = recommendation.priorityLabel,
+                        color = priorityText,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        modifier = Modifier.padding(horizontal = Dimens.sm, vertical = Dimens.xxs),
+                    )
+                }
+            }
+
+            Column(verticalArrangement = Arrangement.spacedBy(Dimens.xxs)) {
+                Text(
+                    text = recommendation.partName,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = recommendation.specHint,
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = MaterialTheme.colorScheme.primary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+
+            Text(
+                text = recommendation.reason,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(Dimens.xxs),
+            ) {
+                Text(
+                    text = "Cek stok di bengkel",
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+                Icon(
+                    imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(Dimens.iconSm),
                 )
             }
         }
@@ -683,6 +1074,7 @@ private fun OdometerCard(
 private fun ComponentHealthCard(
     report: ComponentHealthReport,
     onClick: () -> Unit,
+    onEditClick: () -> Unit,
 ) {
     val semanticColors = GarageThemeDefaults.colors
     val (badgeBg, badgeText, progressColor) = when (report.status) {
@@ -767,6 +1159,17 @@ private fun ComponentHealthCard(
                             modifier = Modifier.padding(horizontal = Dimens.smMd, vertical = Dimens.xs),
                         )
                     }
+                    IconButton(
+                        onClick = onEditClick,
+                        modifier = Modifier.size(Dimens.iconLg),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Edit,
+                            contentDescription = "Edit komponen ${report.component.name}",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(Dimens.iconSm),
+                        )
+                    }
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = null,
@@ -806,6 +1209,7 @@ private fun ComponentDetailResetSheet(
     onCostChange: (String) -> Unit,
     onProviderChange: (String) -> Unit,
     onNotesChange: (String) -> Unit,
+    onEditComponentClick: () -> Unit,
     onConfirmReset: () -> Unit,
     onClose: () -> Unit,
 ) {
@@ -834,8 +1238,17 @@ private fun ComponentDetailResetSheet(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = onClose) {
-                Icon(imageVector = Icons.Filled.Close, contentDescription = "Tutup detail part")
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onEditComponentClick, enabled = !isSubmitting) {
+                    Icon(
+                        imageVector = Icons.Filled.Edit,
+                        contentDescription = "Edit nama atau interval komponen",
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                IconButton(onClick = onClose) {
+                    Icon(imageVector = Icons.Filled.Close, contentDescription = "Tutup detail part")
+                }
             }
         }
 
@@ -1115,6 +1528,97 @@ private fun UpdateKmDialog(
         },
         dismissButton = {
             TextButton(onClick = onDismiss, enabled = !isSubmitting) { Text("Batal") }
+        },
+        confirmButton = {
+            Button(onClick = onConfirm, enabled = !isSubmitting) {
+                Text(if (isSubmitting) "Menyimpan..." else "Simpan", fontWeight = FontWeight.Bold)
+            }
+        },
+    )
+}
+
+@Composable
+private fun EditComponentDialog(
+    originalName: String,
+    nameInput: String,
+    intervalKmInput: String,
+    lastServiceKmInput: String,
+    errorMessage: String?,
+    isSubmitting: Boolean,
+    onNameChange: (String) -> Unit,
+    onIntervalKmChange: (String) -> Unit,
+    onLastServiceKmChange: (String) -> Unit,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.Edit,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+            )
+        },
+        title = {
+            Text(
+                text = "Edit Komponen",
+                fontWeight = FontWeight.Black,
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(Dimens.sm)) {
+                Text(
+                    text = "Sesuaikan nama, interval servis, atau KM servis terakhir untuk \"$originalName\".",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedTextField(
+                    value = nameInput,
+                    onValueChange = onNameChange,
+                    enabled = !isSubmitting,
+                    label = { Text("Nama Komponen *") },
+                    placeholder = { Text("Contoh: Rantai & Gir / Oli Mesin") },
+                    singleLine = true,
+                    shape = RoundedCornerShape(Dimens.radiusMd),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = intervalKmInput,
+                    onValueChange = onIntervalKmChange,
+                    enabled = !isSubmitting,
+                    label = { Text("Interval Servis (km) *") },
+                    placeholder = { Text("Contoh: 2000") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    shape = RoundedCornerShape(Dimens.radiusMd),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = lastServiceKmInput,
+                    onValueChange = onLastServiceKmChange,
+                    enabled = !isSubmitting,
+                    label = { Text("KM Servis Terakhir *") },
+                    placeholder = { Text("Contoh: 35000") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    shape = RoundedCornerShape(Dimens.radiusMd),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                if (!errorMessage.isNullOrBlank()) {
+                    Text(
+                        text = errorMessage,
+                        color = MaterialTheme.colorScheme.error,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss, enabled = !isSubmitting) {
+                Text("Batal")
+            }
         },
         confirmButton = {
             Button(onClick = onConfirm, enabled = !isSubmitting) {

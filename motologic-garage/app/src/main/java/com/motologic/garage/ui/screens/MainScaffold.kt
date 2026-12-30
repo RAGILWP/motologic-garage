@@ -18,11 +18,14 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.automirrored.filled.MenuBook
+import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material.icons.filled.NotificationsActive
 import androidx.compose.material.icons.filled.NotificationsOff
 import androidx.compose.material.icons.filled.Storefront
 import androidx.compose.material.icons.filled.TwoWheeler
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Badge
+import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -33,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
@@ -42,7 +46,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -54,6 +60,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavType
@@ -66,6 +75,7 @@ import com.motologic.garage.data.model.toServiceEntry
 import com.motologic.garage.ui.navigation.GarageRoutes
 import com.motologic.garage.ui.theme.Dimens
 import com.motologic.garage.ui.viewmodel.GarageViewModel
+import com.motologic.garage.ui.viewmodel.PasswordUpdateUiState
 import com.motologic.garage.worker.ServiceReminderScheduler
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -93,26 +103,50 @@ fun MainScaffold(
     viewModel: GarageViewModel,
     userDisplayName: String = "Pemilik Motor",
     userEmail: String = "",
+    userPhone: String? = null,
+    passwordUpdateState: PasswordUpdateUiState = PasswordUpdateUiState(),
     isLoggingOut: Boolean = false,
+    onUpdatePassword: (newPassword: String, confirmPassword: String) -> Unit = { _, _ -> },
+    onClearPasswordStatus: () -> Unit = {},
     onLogoutClick: () -> Unit = {},
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val tabNavController = rememberNavController()
     val backStackEntry by tabNavController.currentBackStackEntryAsState()
     val currentRoute = backStackEntry?.destination?.route ?: GarageRoutes.TAB_VEHICLES
     val activeTab = MainTab.entries.firstOrNull { it.route == currentRoute }
     val isDetailRoute = currentRoute.startsWith("service_detail/")
 
+    var showProfileSheet by rememberSaveable { mutableStateOf(false) }
     var showLogoutDialog by rememberSaveable { mutableStateOf(false) }
     var reminderDialogStatus by rememberSaveable { mutableStateOf<String?>(null) }
     var pendingNotificationAction by rememberSaveable { mutableStateOf<String?>(null) }
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+
+    // Segarkan status booking aktif otomatis saat user kembali ke aplikasi (mis. setelah selesai di MotoLogic Workshop)
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                viewModel.refreshActiveBookingsSilently()
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
+    }
 
     LaunchedEffect(uiState.reminderEnabled) {
         ServiceReminderScheduler.syncPeriodicReminder(
             context = context,
             enabled = uiState.reminderEnabled,
         )
+    }
+
+    // Reset badge Riwayat otomatis ketika user membuka Tab Riwayat (persisten di DataStore)
+    LaunchedEffect(currentRoute) {
+        viewModel.setHistoryTabActive(currentRoute == GarageRoutes.TAB_HISTORY)
     }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -204,6 +238,18 @@ fun MainScaffold(
                     },
                     actions = {
                         if (!isDetailRoute) {
+                            IconButton(
+                                onClick = {
+                                    onClearPasswordStatus()
+                                    showProfileSheet = true
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AccountCircle,
+                                    contentDescription = "Profil pribadi",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                )
+                            }
                             IconButton(onClick = viewModel::openReminderSettingsDialog) {
                                 Icon(
                                     imageVector = if (uiState.reminderEnabled) {
@@ -242,13 +288,24 @@ fun MainScaffold(
         },
         bottomBar = {
             if (!isDetailRoute) {
+                val vehicleBadgeCount = uiState.vehicleTabBadgeCount
+                val historyBadgeCount = uiState.historyTabBadgeCount
+
                 NavigationBar(
                     containerColor = MaterialTheme.colorScheme.surface,
                 ) {
                     MainTab.entries.forEach { tab ->
+                        val badgeCount = when (tab) {
+                            MainTab.VEHICLES -> vehicleBadgeCount
+                            MainTab.HISTORY -> historyBadgeCount
+                            MainTab.WORKSHOPS -> 0
+                        }
                         NavigationBarItem(
                             selected = currentRoute == tab.route,
                             onClick = {
+                                if (tab == MainTab.HISTORY) {
+                                    viewModel.markHistoryTabViewed()
+                                }
                                 tabNavController.navigate(tab.route) {
                                     popUpTo(tabNavController.graph.findStartDestination().id) {
                                         saveState = true
@@ -258,10 +315,23 @@ fun MainScaffold(
                                 }
                             },
                             icon = {
-                                Icon(
-                                    imageVector = tab.icon,
-                                    contentDescription = tab.label,
-                                )
+                                BadgedBox(
+                                    badge = {
+                                        if (badgeCount > 0) {
+                                            Badge {
+                                                Text(
+                                                    text = if (badgeCount > 99) "99+" else badgeCount.toString(),
+                                                    fontWeight = FontWeight.Bold,
+                                                )
+                                            }
+                                        }
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = tab.icon,
+                                        contentDescription = tab.label,
+                                    )
+                                }
                             },
                             label = {
                                 Text(
@@ -303,7 +373,33 @@ fun MainScaffold(
                     onResetProviderChange = viewModel::updateResetProviderInput,
                     onResetNotesChange = viewModel::updateResetNotesInput,
                     onConfirmResetService = viewModel::confirmResetComponentService,
+                    onOpenEditComponent = viewModel::openEditComponentDialog,
+                    onCloseEditComponent = viewModel::closeEditComponentDialog,
+                    onEditComponentNameChange = viewModel::updateEditComponentName,
+                    onEditComponentIntervalKmChange = viewModel::updateEditComponentIntervalKm,
+                    onEditComponentLastServiceKmChange = viewModel::updateEditComponentLastServiceKm,
+                    onSubmitEditComponent = viewModel::submitEditComponent,
                     onCancelActiveBooking = viewModel::cancelActiveBooking,
+                    onBookFromRecommendation = { recommendation ->
+                        viewModel.openBookingFromRecommendation(recommendation)
+                        tabNavController.navigate(GarageRoutes.TAB_WORKSHOPS) {
+                            popUpTo(tabNavController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    },
+                    onCheckSparePartInWorkshops = { category ->
+                        viewModel.setPreferredCatalogCategory(category)
+                        tabNavController.navigate(GarageRoutes.TAB_WORKSHOPS) {
+                            popUpTo(tabNavController.graph.findStartDestination().id) {
+                                saveState = true
+                            }
+                            launchSingleTop = true
+                            restoreState = true
+                        }
+                    },
                     onPhotoSavedFeedback = viewModel::showFeedbackMessage,
                     onPhotoErrorFeedback = viewModel::showActionError,
                     onDismissFeedback = viewModel::clearFeedback,
@@ -337,9 +433,26 @@ fun MainScaffold(
                 WorkshopListScreen(
                     uiState = uiState,
                     onRefresh = viewModel::refreshAllData,
-                    onOpenBooking = viewModel::openBookingSheet,
+                    onOpenCatalog = viewModel::openWorkshopCatalog,
+                    onCloseCatalog = viewModel::closeWorkshopCatalog,
+                    onToggleCatalogOnlyCompatible = viewModel::toggleCatalogOnlyCompatible,
+                    onSelectCatalogCategory = viewModel::selectCatalogCategory,
+                    onCatalogSearchChange = viewModel::updateCatalogSearchQuery,
+                    onResetCatalogFilters = viewModel::resetCatalogFilters,
+                    onAddToCatalogCart = viewModel::addToCatalogCart,
+                    onIncrementCartItem = viewModel::incrementCartItem,
+                    onDecrementCartItem = viewModel::decrementCartItem,
+                    onRemoveCartItem = viewModel::removeCartItem,
+                    onClearCatalogCart = viewModel::clearCatalogCart,
+                    onProceedCartToBooking = { ws -> viewModel.proceedCatalogCartToBooking(ws) },
+                    onClearPreferredCategory = viewModel::clearPreferredCatalogCategory,
+                    onOpenBooking = { ws -> viewModel.openBookingSheet(ws) },
                     onCloseBooking = viewModel::closeBookingSheet,
+                    onToggleRecommendation = viewModel::toggleBookingRecommendation,
                     onTogglePackage = viewModel::toggleServicePackage,
+                    onBookingScheduledDateChange = viewModel::updateBookingScheduledDate,
+                    onBookingScheduledTimeChange = viewModel::updateBookingScheduledTime,
+                    onToggleBookingManualTimeMode = viewModel::toggleBookingManualTimeMode,
                     onBookingNotesChange = viewModel::updateBookingCustomNotes,
                     onSubmitBooking = {
                         viewModel.submitBooking(
@@ -488,6 +601,42 @@ fun MainScaffold(
                 }
             },
         )
+    }
+
+    if (showProfileSheet) {
+        val profileSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = {
+                onClearPasswordStatus()
+                showProfileSheet = false
+            },
+            sheetState = profileSheetState,
+            containerColor = MaterialTheme.colorScheme.surface,
+        ) {
+            ProfileSheetContent(
+                userDisplayName = userDisplayName,
+                userEmail = userEmail,
+                userPhone = userPhone,
+                vehicles = uiState.vehicles,
+                selectedVehicleId = uiState.selectedVehicle?.id,
+                passwordUpdateState = passwordUpdateState,
+                isSubmittingVehicleAction = uiState.isSubmittingAction,
+                isLoggingOut = isLoggingOut,
+                onUpdatePassword = onUpdatePassword,
+                onClearPasswordStatus = onClearPasswordStatus,
+                onDeleteVehicle = { vehicleId ->
+                    viewModel.deleteVehicle(vehicleId)
+                },
+                onRequestLogout = {
+                    showProfileSheet = false
+                    showLogoutDialog = true
+                },
+                onClose = {
+                    onClearPasswordStatus()
+                    showProfileSheet = false
+                },
+            )
+        }
     }
 
     if (showLogoutDialog) {

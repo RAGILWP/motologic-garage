@@ -1,18 +1,29 @@
 package com.motologic.garage.data.repository
 
 import com.motologic.garage.data.model.ActiveBooking
+import com.motologic.garage.data.model.BookingCartItemDto
+import com.motologic.garage.data.model.CatalogCartItem
+import com.motologic.garage.data.model.CatalogStockStatus
+import com.motologic.garage.data.model.RiderWorkOrderDetailDto
 import com.motologic.garage.data.model.ServiceRecord
 import com.motologic.garage.data.model.ServiceRecordSource
 import com.motologic.garage.data.model.Vehicle
 import com.motologic.garage.data.model.VehicleBodyType
 import com.motologic.garage.data.model.VehicleComponent
+import com.motologic.garage.data.model.WorkshopCatalogItem
 import com.motologic.garage.data.model.WorkshopPartner
 import com.motologic.garage.data.model.WorkshopPartnersLoadResult
+import com.motologic.garage.data.model.WorkshopServiceRecommendation
+import com.motologic.garage.data.model.WorkshopServicedComponentUpdate
 import com.motologic.garage.data.model.WorkshopSyncResult
 import com.motologic.garage.data.model.WorkshopTransactionSyncDto
 import com.motologic.garage.data.util.IsoTimestampParser
+import com.motologic.garage.domain.ActiveBookingStatusPolicy
 import com.motologic.garage.domain.ComponentHealthCalculator
 import com.motologic.garage.domain.PlateNumberFormatter
+import com.motologic.garage.domain.SparePartRecommendationEngine
+import com.motologic.garage.domain.WorkshopComponentMatcher
+import com.motologic.garage.domain.detectMotorcycleBodyType
 
 interface GarageRepository {
     suspend fun getVehicles(userId: String): List<Vehicle>
@@ -20,6 +31,9 @@ interface GarageRepository {
     suspend fun getServiceRecords(vehicleId: String): List<ServiceRecord>
     suspend fun getWorkshopPartners(): WorkshopPartnersLoadResult
     suspend fun getActiveBookings(userId: String, vehicles: List<Vehicle>): Map<String, ActiveBooking>
+    suspend fun getWorkshopServiceRecommendations(): List<WorkshopServiceRecommendation> = emptyList()
+    suspend fun getWorkshopServicedComponentUpdates(): List<WorkshopServicedComponentUpdate> = emptyList()
+    suspend fun getWorkshopPublicCatalog(workshopId: String): List<WorkshopCatalogItem> = emptyList()
 
     suspend fun addVehicle(
         userId: String,
@@ -32,6 +46,12 @@ interface GarageRepository {
     ): Vehicle
 
     suspend fun updateOdometer(vehicleId: String, newOdometerKm: Int): Vehicle?
+
+    suspend fun deleteVehicle(vehicleId: String, userId: String): Result<Unit> = Result.success(Unit)
+
+    suspend fun updateComponent(component: VehicleComponent): VehicleComponent = component
+
+    suspend fun deleteComponent(componentId: String) = Unit
 
     suspend fun markComponentServiced(
         component: VehicleComponent,
@@ -66,6 +86,15 @@ interface GarageRepository {
         workshop: WorkshopPartner,
         serviceSummary: String,
         estimatedCost: Long,
+        vehicleBrand: String? = vehicle.brand.trim().takeIf { it.isNotBlank() },
+        vehicleModel: String? = vehicle.model.trim().takeIf { it.isNotBlank() },
+        vehicleType: String? = detectMotorcycleBodyType(vehicle.brand, vehicle.model).label,
+        odometerKm: Int? = vehicle.odometerKm.coerceAtLeast(0),
+        scheduledDate: String? = null,
+        scheduledTime: String? = null,
+        cartItems: List<CatalogCartItem> = emptyList(),
+        bookingItems: List<BookingCartItemDto> = emptyList(),
+        estimatedTotal: Long? = estimatedCost.takeIf { it > 0L },
     ): ActiveBooking
 
     suspend fun cancelBooking(
@@ -301,7 +330,11 @@ class InMemoryGarageRepository(
     )
 
     private val activeBookingsByVehicle = mutableMapOf<String, ActiveBooking>()
+    private val workshopRecommendations = mutableListOf<WorkshopServiceRecommendation>()
+    private val servicedComponentUpdates = mutableListOf<WorkshopServicedComponentUpdate>()
+    private val catalogByWorkshop = mutableMapOf<String, List<WorkshopCatalogItem>>()
     private val remoteWorkshopTransactions = mutableListOf<WorkshopTransactionSyncDto>()
+    private val remoteWorkOrderDetailsByTxId = mutableMapOf<String, RiderWorkOrderDetailDto>()
     val submittedBookingPayloads = mutableListOf<SubmittedBookingCapture>()
 
     var failNextLoadError: Throwable? = null
@@ -316,9 +349,20 @@ class InMemoryGarageRepository(
         val customerPhone: String?,
         val complaint: String,
         val status: String,
+        val vehicleBrand: String? = null,
+        val vehicleModel: String? = null,
+        val vehicleType: String? = null,
+        val odometerKm: Int? = null,
+        val scheduledDate: String? = null,
+        val scheduledTime: String? = null,
+        val bookingItems: List<BookingCartItemDto> = emptyList(),
+        val estimatedTotal: Long? = null,
     )
 
     init {
+        catalogByWorkshop["ws-1"] = sampleCatalogFor("ws-1")
+        catalogByWorkshop["ws-2"] = sampleCatalogFor("ws-2")
+        catalogByWorkshop["ws-3"] = sampleCatalogFor("ws-3")
         if (!seedInitialData) {
             vehicles.clear()
             components.clear()
@@ -326,9 +370,170 @@ class InMemoryGarageRepository(
         }
     }
 
+    private fun sampleCatalogFor(workshopId: String): List<WorkshopCatalogItem> = listOf(
+        WorkshopCatalogItem(
+            id = "$workshopId-oli-matic",
+            workshopId = workshopId,
+            name = "Oli Mesin Matic SPX 2 0.8L (JASO MB)",
+            category = "Oli",
+            sellingPrice = 65_000L,
+            stockQty = 14,
+            stockStatus = CatalogStockStatus.AVAILABLE,
+            compatibleVehicleTypes = listOf("Skutik", "Maxi"),
+            compatibleModels = "Vario 160, Beat, Scoopy, NMAX, PCX",
+            description = "Pelumas full synthetic SAE 10W-30 berstandar API SL & JASO MB khusus skutik berkopling kering. Menjaga tarikan tetap enteng di kemacetan harian, menekan penguapan oli, dan direkomendasikan diganti setiap 2.000 km.",
+        ),
+        WorkshopCatalogItem(
+            id = "$workshopId-oli-gardan",
+            workshopId = workshopId,
+            name = "Oli Gardan Matic 120ml",
+            category = "Oli",
+            sellingPrice = 22_000L,
+            stockQty = 10,
+            stockStatus = CatalogStockStatus.AVAILABLE,
+            compatibleVehicleTypes = listOf("Skutik", "Maxi"),
+            compatibleModels = "Vario, Beat, NMAX, Aerox",
+            description = "Oli transmisi roda gigi akhir matic untuk meredam gesekan & suara dengung gardan.",
+        ),
+        WorkshopCatalogItem(
+            id = "$workshopId-oli-sport",
+            workshopId = workshopId,
+            name = "Oli Mesin Sport & Trail 1L (JASO MA2)",
+            category = "Oli",
+            sellingPrice = 95_000L,
+            stockQty = 8,
+            stockStatus = CatalogStockStatus.AVAILABLE,
+            compatibleVehicleTypes = listOf("Sport", "Trail"),
+            compatibleModels = "WR 155, CRF 150, KLX 150, CBR 150, R15",
+            description = "Oli synthetic ester SAE 10W-40 standar JASO MA2 & API SN untuk mesin berputaran tinggi. Melindungi kopling basah anti selip saat melibas tanjakan off-road maupun touring jarak jauh, serta menjaga suhu mesin tetap stabil.",
+        ),
+        WorkshopCatalogItem(
+            id = "$workshopId-busi",
+            workshopId = workshopId,
+            name = "Busi NGK Standar / Iridium",
+            category = "Busi",
+            sellingPrice = 35_000L,
+            stockQty = 12,
+            stockStatus = CatalogStockStatus.AVAILABLE,
+            compatibleVehicleTypes = listOf("Universal"),
+            compatibleModels = null,
+            description = "Pembakaran lebih fokus, starter pagi lebih mudah, dan konsumsi bahan bakar lebih efisien.",
+        ),
+        WorkshopCatalogItem(
+            id = "$workshopId-rem",
+            workshopId = workshopId,
+            name = "Kampas Rem Cakram Depan",
+            category = "Kampas Rem",
+            sellingPrice = 55_000L,
+            stockQty = 2,
+            stockStatus = CatalogStockStatus.LOW,
+            compatibleVehicleTypes = listOf("Universal"),
+            compatibleModels = null,
+            description = "Material non-asbestos pakem di kondisi hujan maupun kering serta ramah terhadap piringan cakram.",
+        ),
+        WorkshopCatalogItem(
+            id = "$workshopId-cvt",
+            workshopId = workshopId,
+            name = "Paket V-Belt & Roller CVT",
+            category = "CVT / Rantai",
+            sellingPrice = 185_000L,
+            stockQty = 5,
+            stockStatus = CatalogStockStatus.AVAILABLE,
+            compatibleVehicleTypes = listOf("Skutik", "Maxi"),
+            compatibleModels = "Vario 160, PCX 160, NMAX 155",
+            description = "Paket lengkap sabuk penggerak V-Belt OEM + 1 set roller + grease pulley CVT untuk menghilangkan gejala gredek dan mengembalikan akselerasi awal.",
+        ),
+        WorkshopCatalogItem(
+            id = "$workshopId-rantai",
+            workshopId = workshopId,
+            name = "Rantai & Gir Set Heavy Duty 428",
+            category = "CVT / Rantai",
+            sellingPrice = 215_000L,
+            stockQty = 3,
+            stockStatus = CatalogStockStatus.LOW,
+            compatibleVehicleTypes = listOf("Trail", "Sport", "Bebek"),
+            compatibleModels = "WR 155, KLX 150, CRF 150, Supra",
+            description = "Gir baja karbon dengan rantai tebal tipe 428HSBT tahan mulur untuk penggunaan harian berat maupun jalur tanah.",
+        ),
+        WorkshopCatalogItem(
+            id = "$workshopId-filter",
+            workshopId = workshopId,
+            name = "Filter Udara Saringan Elemen",
+            category = "Filter",
+            sellingPrice = 48_000L,
+            stockQty = 0,
+            stockStatus = CatalogStockStatus.OUT_OF_STOCK,
+            compatibleVehicleTypes = listOf("Skutik"),
+            compatibleModels = "Vario 160, Stylo 160",
+            description = "Saringan udara tipe viscous paper untuk menyaring debu halus menuju ruang bakar.",
+        ),
+        WorkshopCatalogItem(
+            id = "$workshopId-jasa",
+            workshopId = workshopId,
+            name = "Jasa Servis Ringan & Tune Up",
+            category = "Jasa",
+            sellingPrice = 50_000L,
+            stockQty = 0,
+            stockStatus = CatalogStockStatus.AVAILABLE,
+            compatibleVehicleTypes = listOf("Universal"),
+            compatibleModels = null,
+            description = "Meliputi pembersihan throttle body/karburator, cek busi, cek tekanan ban, setel rem, cek aki & kelistrikan, serta pelumasan rantai/pengecekan CVT.",
+        ),
+    )
+
+    fun setWorkshopCatalog(workshopId: String, items: List<WorkshopCatalogItem>) {
+        catalogByWorkshop[workshopId] = items.toList()
+    }
+
     fun seedWorkshopTransactions(items: List<WorkshopTransactionSyncDto>) {
         remoteWorkshopTransactions.clear()
         remoteWorkshopTransactions.addAll(items)
+    }
+
+    fun seedWorkOrderDetails(details: List<RiderWorkOrderDetailDto>) {
+        remoteWorkOrderDetailsByTxId.clear()
+        details.forEach { remoteWorkOrderDetailsByTxId[it.transactionId] = it }
+    }
+
+    fun setRemoteBookings(bookings: Map<String, ActiveBooking>) {
+        activeBookingsByVehicle.clear()
+        activeBookingsByVehicle.putAll(bookings)
+    }
+
+    fun clearRemoteBookings() {
+        activeBookingsByVehicle.clear()
+    }
+
+    fun setWorkshopRecommendations(items: List<WorkshopServiceRecommendation>) {
+        workshopRecommendations.clear()
+        workshopRecommendations.addAll(items)
+    }
+
+    fun clearWorkshopRecommendations() {
+        workshopRecommendations.clear()
+    }
+
+    fun setWorkshopServicedComponentUpdates(items: List<WorkshopServicedComponentUpdate>) {
+        servicedComponentUpdates.clear()
+        servicedComponentUpdates.addAll(items)
+    }
+
+    fun clearWorkshopServicedComponentUpdates() {
+        servicedComponentUpdates.clear()
+    }
+
+    fun seedVehicleWithComponents(vehicle: Vehicle, vehicleComponents: List<VehicleComponent>) {
+        vehicles.removeAll { it.id == vehicle.id }
+        vehicles.add(vehicle)
+        components.removeAll { it.vehicleId == vehicle.id }
+        components.addAll(vehicleComponents)
+    }
+
+    fun setRemoteVehicleOdometer(vehicleId: String, newOdometerKm: Int) {
+        val idx = vehicles.indexOfFirst { it.id == vehicleId }
+        if (idx >= 0) {
+            vehicles[idx] = vehicles[idx].copy(odometerKm = newOdometerKm.coerceAtLeast(0))
+        }
     }
 
     override suspend fun getVehicles(userId: String): List<Vehicle> {
@@ -357,7 +562,25 @@ class InMemoryGarageRepository(
     override suspend fun getActiveBookings(
         userId: String,
         vehicles: List<Vehicle>,
-    ): Map<String, ActiveBooking> = activeBookingsByVehicle.toMap()
+    ): Map<String, ActiveBooking> = activeBookingsByVehicle
+        .filterValues { booking ->
+            ActiveBookingStatusPolicy.isActive(booking.status, booking.transactionId)
+        }
+        .toMap()
+
+    override suspend fun getWorkshopServiceRecommendations(): List<WorkshopServiceRecommendation> =
+        workshopRecommendations.filter { it.hasContent }.toList()
+
+    override suspend fun getWorkshopServicedComponentUpdates(): List<WorkshopServicedComponentUpdate> =
+        servicedComponentUpdates.toList()
+
+    override suspend fun getWorkshopPublicCatalog(workshopId: String): List<WorkshopCatalogItem> {
+        failNextActionError?.let { err ->
+            failNextActionError = null
+            throw err
+        }
+        return catalogByWorkshop[workshopId]?.toList() ?: sampleCatalogFor(workshopId)
+    }
 
     override suspend fun addVehicle(
         userId: String,
@@ -411,6 +634,38 @@ class InMemoryGarageRepository(
         val updated = vehicles[idx].copy(odometerKm = newOdometerKm)
         vehicles[idx] = updated
         return updated
+    }
+
+    override suspend fun updateComponent(component: VehicleComponent): VehicleComponent {
+        failNextActionError?.let { err ->
+            failNextActionError = null
+            throw err
+        }
+        val idx = components.indexOfFirst { it.id == component.id }
+        if (idx >= 0) {
+            components[idx] = component
+        }
+        return component
+    }
+
+    override suspend fun deleteComponent(componentId: String) {
+        components.removeAll { it.id == componentId }
+    }
+
+    override suspend fun deleteVehicle(vehicleId: String, userId: String): Result<Unit> {
+        failNextActionError?.let { err ->
+            failNextActionError = null
+            return Result.failure(err)
+        }
+        val removed = vehicles.removeAll { it.id == vehicleId }
+        if (!removed) {
+            return Result.failure(IllegalArgumentException("Kendaraan tidak ditemukan."))
+        }
+        components.removeAll { it.vehicleId == vehicleId }
+        serviceRecords.removeAll { it.vehicleId == vehicleId }
+        activeBookingsByVehicle.remove(vehicleId)
+        workshopRecommendations.removeAll { it.vehicleId == vehicleId }
+        return Result.success(Unit)
     }
 
     override suspend fun markComponentServiced(
@@ -489,21 +744,32 @@ class InMemoryGarageRepository(
             tx.status.equals("completed", ignoreCase = true) &&
                 PlateNumberFormatter.isSamePlate(tx.nopol, vehicle.plateNumber)
         }
-        val existingTxIds = serviceRecords
-            .filter { it.vehicleId == vehicle.id }
-            .mapNotNull { it.externalTransactionId }
-            .toMutableSet()
+        val existingIndexByTxId = serviceRecords
+            .mapIndexedNotNull { idx, rec ->
+                if (rec.vehicleId == vehicle.id && rec.externalTransactionId != null) {
+                    rec.externalTransactionId to idx
+                } else {
+                    null
+                }
+            }
+            .toMap()
+            .toMutableMap()
 
         var added = 0
+        var backfilled = 0
+        val resetNames = linkedSetOf<String>()
+
         matched.forEach { tx ->
-            if (tx.id !in existingTxIds) {
-                existingTxIds.add(tx.id)
+            val detail = remoteWorkOrderDetailsByTxId[tx.id]
+            val existingIdx = existingIndexByTxId[tx.id]
+            if (existingIdx == null) {
+                val txMillis = IsoTimestampParser.parseToMillis(tx.createdAt)
                 serviceRecords.add(
                     0,
                     ServiceRecord(
                         id = "rec-${idSeq++}",
                         vehicleId = vehicle.id,
-                        dateMillis = IsoTimestampParser.parseToMillis(tx.createdAt),
+                        dateMillis = txMillis,
                         odometerKm = vehicle.odometerKm,
                         serviceType = tx.resolvedTitle,
                         providerName = tx.resolvedWorkshopName,
@@ -512,14 +778,69 @@ class InMemoryGarageRepository(
                         notes = tx.resolvedNotes,
                         source = ServiceRecordSource.WORKSHOP_SYNC,
                         externalTransactionId = tx.id,
+                        complaint = detail?.complaint?.trim()?.takeIf { it.isNotBlank() },
+                        mechanicNotes = detail?.mechanicNotes?.trim()?.takeIf { it.isNotBlank() },
+                        mechanicName = detail?.mechanicName?.trim()?.takeIf { it.isNotBlank() },
                     )
                 )
+                // Shift tracked indices after head insertion
+                existingIndexByTxId.replaceAll { _, oldIdx -> oldIdx + 1 }
+                existingIndexByTxId[tx.id] = 0
                 added++
+
+                val itemNames = buildList {
+                    addAll(tx.items.map { it.snapshotName })
+                    if (isEmpty()) add(tx.resolvedTitle)
+                }
+                val vehicleComponents = components.filter { it.vehicleId == vehicle.id }
+                val matchedComps = WorkshopComponentMatcher.matchComponentsForServiceItems(
+                    itemNames = itemNames,
+                    existingComponents = vehicleComponents,
+                )
+                for (comp in matchedComps) {
+                    val idx = components.indexOfFirst { it.id == comp.id }
+                    if (idx < 0) continue
+                    val currentComp = components[idx]
+                    if (!WorkshopComponentMatcher.shouldResetComponentFromReceipt(currentComp, txMillis)) {
+                        continue
+                    }
+                    components[idx] = currentComp.copy(
+                        lastServiceKm = WorkshopComponentMatcher.computeUpdatedLastServiceKm(
+                            component = currentComp,
+                            recordedOdometerKm = vehicle.odometerKm,
+                        ),
+                        lastServiceDateMillis = txMillis,
+                    )
+                    resetNames.add(currentComp.name)
+                }
+            } else if (detail != null) {
+                val existing = serviceRecords[existingIdx]
+                val nextComplaint = existing.complaint?.takeIf { it.isNotBlank() }
+                    ?: detail.complaint?.trim()?.takeIf { it.isNotBlank() }
+                val nextMechanicNotes = existing.mechanicNotes?.takeIf { it.isNotBlank() }
+                    ?: detail.mechanicNotes?.trim()?.takeIf { it.isNotBlank() }
+                val nextMechanicName = existing.mechanicName?.takeIf { it.isNotBlank() }
+                    ?: detail.mechanicName?.trim()?.takeIf { it.isNotBlank() }
+
+                if (
+                    nextComplaint != existing.complaint ||
+                    nextMechanicNotes != existing.mechanicNotes ||
+                    nextMechanicName != existing.mechanicName
+                ) {
+                    serviceRecords[existingIdx] = existing.copy(
+                        complaint = nextComplaint,
+                        mechanicNotes = nextMechanicNotes,
+                        mechanicName = nextMechanicName,
+                    )
+                    backfilled++
+                }
             }
         }
         return WorkshopSyncResult(
             newlySyncedCount = added,
             matchedTransactionCount = matched.size,
+            backfilledCount = backfilled,
+            resetComponentNames = resetNames.toList(),
         )
     }
 
@@ -531,6 +852,15 @@ class InMemoryGarageRepository(
         workshop: WorkshopPartner,
         serviceSummary: String,
         estimatedCost: Long,
+        vehicleBrand: String?,
+        vehicleModel: String?,
+        vehicleType: String?,
+        odometerKm: Int?,
+        scheduledDate: String?,
+        scheduledTime: String?,
+        cartItems: List<CatalogCartItem>,
+        bookingItems: List<BookingCartItemDto>,
+        estimatedTotal: Long?,
     ): ActiveBooking {
         failNextActionError?.let { err ->
             failNextActionError = null
@@ -544,6 +874,28 @@ class InMemoryGarageRepository(
                 queueStatus = ComponentHealthCalculator.resolveQueueStatus(nextQueue),
             )
         }
+        val mappedItems = bookingItems.ifEmpty {
+            cartItems.map { ci ->
+                BookingCartItemDto(
+                    id = ci.item.id,
+                    name = ci.item.name,
+                    qty = ci.safeQuantity,
+                    price = ci.item.sellingPrice.coerceAtLeast(0L),
+                    checked = true,
+                    isService = SparePartRecommendationEngine.resolveDisplayCategory(ci.item)
+                        .equals("Jasa", ignoreCase = true),
+                )
+            }
+        }
+        val displaySummary = serviceSummary.trim().ifBlank {
+            if (mappedItems.isNotEmpty()) {
+                mappedItems.joinToString(", ") { item ->
+                    if (item.safeQty > 1) "${item.safeName} (${item.safeQty}x)" else item.safeName
+                }
+            } else {
+                "Booking Servis Bengkel"
+            }
+        }
         submittedBookingPayloads.add(
             SubmittedBookingCapture(
                 userId = userId,
@@ -551,17 +903,27 @@ class InMemoryGarageRepository(
                 plateNumber = vehicle.plateNumber,
                 customerName = customerName,
                 customerPhone = customerPhone,
-                complaint = serviceSummary,
+                complaint = serviceSummary.trim(),
                 status = "queued",
+                vehicleBrand = vehicleBrand?.trim()?.takeIf { it.isNotBlank() },
+                vehicleModel = vehicleModel?.trim()?.takeIf { it.isNotBlank() },
+                vehicleType = vehicleType?.trim()?.takeIf { it.isNotBlank() },
+                odometerKm = odometerKm?.coerceAtLeast(0),
+                scheduledDate = scheduledDate?.trim()?.takeIf { it.isNotBlank() },
+                scheduledTime = scheduledTime?.trim()?.takeIf { it.isNotBlank() },
+                bookingItems = mappedItems,
+                estimatedTotal = estimatedTotal?.takeIf { it >= 0L },
             )
         )
         val booking = ActiveBooking(
             id = "book-${idSeq++}",
             vehicleId = vehicle.id,
             workshopName = workshop.name,
-            serviceSummary = serviceSummary,
-            estimatedCost = estimatedCost,
+            serviceSummary = displaySummary,
+            estimatedCost = estimatedTotal ?: estimatedCost,
             status = "queued",
+            scheduledDate = scheduledDate?.trim()?.takeIf { it.isNotBlank() },
+            scheduledTime = scheduledTime?.trim()?.takeIf { it.isNotBlank() },
         )
         activeBookingsByVehicle[vehicle.id] = booking
         return booking
@@ -583,5 +945,7 @@ class InMemoryGarageRepository(
         components.clear()
         serviceRecords.clear()
         activeBookingsByVehicle.clear()
+        workshopRecommendations.clear()
+        servicedComponentUpdates.clear()
     }
 }

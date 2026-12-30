@@ -1,5 +1,8 @@
 package com.motologic.garage.ui.screens
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -14,7 +17,11 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ReceiptLong
+import androidx.compose.material.icons.automirrored.filled.ReceiptLong
+import androidx.compose.material.icons.filled.Build
+import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.Engineering
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Verified
 import androidx.compose.material3.Button
@@ -22,14 +29,22 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import com.motologic.garage.data.model.BaseServiceEntry
 import com.motologic.garage.data.model.ManualServiceEntry
 import com.motologic.garage.data.model.Vehicle
@@ -53,6 +68,7 @@ fun ServiceDetailScreen(
     modifier: Modifier = Modifier,
 ) {
     val semanticColors = GarageThemeDefaults.colors
+    val context = LocalContext.current
 
     if (entry == null) {
         Column(
@@ -63,7 +79,7 @@ fun ServiceDetailScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Icon(
-                imageVector = Icons.Filled.ReceiptLong,
+                imageVector = Icons.AutoMirrored.Filled.ReceiptLong,
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.size(Dimens.iconXl),
@@ -104,6 +120,13 @@ fun ServiceDetailScreen(
         else -> MaterialTheme.colorScheme.secondaryContainer to MaterialTheme.colorScheme.onSecondaryContainer
     }
 
+    val headerSubtitle = when (entry) {
+        is WorkshopSyncedServiceEntry -> "${entry.providerLabel} • ${entry.receiptCode}"
+        else -> entry.providerLabel
+    }
+
+    var copiedTxId by remember(entry.id) { mutableStateOf(false) }
+
     Column(
         modifier = modifier
             .fillMaxSize()
@@ -111,7 +134,7 @@ fun ServiceDetailScreen(
             .padding(Dimens.md),
         verticalArrangement = Arrangement.spacedBy(Dimens.md),
     ) {
-        // Header Ringkasan Polimorfik
+        // Header Ringkasan (tanpa duplikasi judul)
         Card(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(Dimens.radiusXl),
@@ -157,7 +180,7 @@ fun ServiceDetailScreen(
                 )
 
                 Text(
-                    text = entry.formatSummary(),
+                    text = headerSubtitle,
                     style = MaterialTheme.typography.bodySmall,
                     color = semanticColors.bannerAccent,
                     fontWeight = FontWeight.SemiBold,
@@ -169,6 +192,58 @@ fun ServiceDetailScreen(
                     fontWeight = FontWeight.Black,
                     color = semanticColors.onBanner,
                 )
+            }
+        }
+
+        // Callout Menonjol: Catatan Mekanik (saran jadwal servis / temuan pemeriksaan)
+        val mechanicNotesText = entry.mechanicNotes?.trim().orEmpty()
+        if (mechanicNotesText.isNotBlank()) {
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(Dimens.radiusLg),
+                colors = CardDefaults.cardColors(containerColor = semanticColors.infoContainer),
+                border = BorderStroke(Dimens.borderThin, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(Dimens.md),
+                    verticalArrangement = Arrangement.spacedBy(Dimens.sm),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(Dimens.sm),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Engineering,
+                            contentDescription = null,
+                            tint = semanticColors.onInfoContainer,
+                            modifier = Modifier.size(Dimens.iconMd),
+                        )
+                        Column {
+                            Text(
+                                text = "Catatan Mekanik",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Black,
+                                color = semanticColors.onInfoContainer,
+                            )
+                            val mechName = entry.mechanicName?.trim().orEmpty()
+                            if (mechName.isNotBlank()) {
+                                Text(
+                                    text = "Oleh $mechName",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = semanticColors.onInfoContainer.copy(alpha = 0.8f),
+                                )
+                            }
+                        }
+                    }
+                    Text(
+                        text = mechanicNotesText,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontWeight = FontWeight.Medium,
+                        color = semanticColors.onInfoContainer,
+                    )
+                }
             }
         }
 
@@ -202,6 +277,9 @@ fun ServiceDetailScreen(
                     label = "Lokasi / Penyedia",
                     value = entry.providerLabel,
                 )
+                entry.mechanicName?.trim()?.takeIf { it.isNotBlank() }?.let { mechName ->
+                    DetailInfoRow(label = "Mekanik", value = mechName)
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -230,31 +308,106 @@ fun ServiceDetailScreen(
                     }
                 }
 
+                // Keluhan Awal (bila berasal dari Work Order)
+                val complaintText = entry.complaint?.trim().orEmpty()
+                if (complaintText.isNotBlank()) {
+                    HorizontalDivider()
+                    Column(verticalArrangement = Arrangement.spacedBy(Dimens.xs)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(Dimens.xs),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Build,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(Dimens.iconSm),
+                            )
+                            Text(
+                                text = "Keluhan Awal",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            text = complaintText,
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
+                }
+
+                // Rincian Item Nota / Catatan Pribadi (terpisah dari Catatan Mekanik)
+                HorizontalDivider()
+                Column(verticalArrangement = Arrangement.spacedBy(Dimens.xs)) {
+                    Text(
+                        text = if (entry.isVerifiedWorkshopReceipt) "Rincian Item Nota" else "Catatan Servis",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = entry.notes.ifBlank { "Tidak ada rincian tambahan." },
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+
+                // Info Transaksi Bengkel (UUID bertumpuk vertikal + monospace 1 baris + tombol Salin)
                 if (entry is WorkshopSyncedServiceEntry && entry.externalTransactionId.isNotBlank()) {
                     HorizontalDivider()
                     DetailInfoRow(
                         label = "Kode Nota Bengkel",
                         value = entry.receiptCode,
                     )
-                    DetailInfoRow(
-                        label = "ID Transaksi",
-                        value = entry.externalTransactionId,
-                    )
-                }
-
-                HorizontalDivider()
-
-                Column(verticalArrangement = Arrangement.spacedBy(Dimens.xs)) {
-                    Text(
-                        text = "Catatan & Rincian Item",
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                    Text(
-                        text = entry.notes.ifBlank { "Tidak ada catatan tambahan." },
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
+                    Column(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(Dimens.xxs),
+                    ) {
+                        Text(
+                            text = "ID Transaksi",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        Surface(
+                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f),
+                            shape = RoundedCornerShape(Dimens.radiusSm),
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = Dimens.smMd, end = Dimens.xs, top = Dimens.xxs, bottom = Dimens.xxs),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    text = entry.externalTransactionId,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontFamily = FontFamily.Monospace,
+                                    ),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                IconButton(
+                                    onClick = {
+                                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                        clipboard?.setPrimaryClip(
+                                            ClipData.newPlainText("ID Transaksi", entry.externalTransactionId)
+                                        )
+                                        copiedTxId = true
+                                    },
+                                ) {
+                                    Icon(
+                                        imageVector = if (copiedTxId) Icons.Filled.Check else Icons.Filled.ContentCopy,
+                                        contentDescription = if (copiedTxId) "ID transaksi disalin" else "Salin ID transaksi",
+                                        tint = if (copiedTxId) semanticColors.success else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(Dimens.iconSm),
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

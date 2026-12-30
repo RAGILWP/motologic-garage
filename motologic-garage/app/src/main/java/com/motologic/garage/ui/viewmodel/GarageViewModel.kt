@@ -11,21 +11,37 @@ import com.motologic.garage.data.local.GaragePreferences
 import com.motologic.garage.data.local.GaragePreferencesState
 import com.motologic.garage.data.local.GaragePreferencesStore
 import com.motologic.garage.data.model.ActiveBooking
+import com.motologic.garage.data.model.BookingCartItemDto
 import com.motologic.garage.data.model.BookingEstimate
+import com.motologic.garage.data.model.BookingServiceRecommendation
+import com.motologic.garage.data.model.CatalogCartItem
 import com.motologic.garage.data.model.ComponentHealthReport
 import com.motologic.garage.data.model.ComponentHealthStatus
 import com.motologic.garage.data.model.ServicePackage
 import com.motologic.garage.data.model.ServiceRecord
+import com.motologic.garage.data.model.ServiceRecordSource
+import com.motologic.garage.data.model.SparePartRecommendation
 import com.motologic.garage.data.model.Vehicle
 import com.motologic.garage.data.model.VehicleBodyType
 import com.motologic.garage.data.model.VehicleComponent
+import com.motologic.garage.data.model.WorkshopCatalogItem
 import com.motologic.garage.data.model.WorkshopPartner
+import com.motologic.garage.data.model.WorkshopServiceRecommendation
+import com.motologic.garage.data.model.WorkshopServicedComponentUpdate
 import com.motologic.garage.data.repository.AuthUser
 import com.motologic.garage.data.repository.GarageRepository
 import com.motologic.garage.data.repository.SupabaseGarageRepository
 import com.motologic.garage.data.util.ErrorMessageMapper
+import com.motologic.garage.domain.ActiveBookingStatusPolicy
+import com.motologic.garage.domain.BookingRecommendationEngine
 import com.motologic.garage.domain.ComponentHealthCalculator
 import com.motologic.garage.domain.PlateNumberFormatter
+import com.motologic.garage.domain.SparePartRecommendationEngine
+import com.motologic.garage.domain.applyServicedComponentsWithDiff
+import com.motologic.garage.domain.detectMotorcycleBodyType
+import com.motologic.garage.domain.diffComponentsForBodyType
+import com.motologic.garage.domain.filterWorkshopCatalog
+import com.motologic.garage.domain.isServicedUpdateForVehicle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +49,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.time.LocalDate
 
 data class GarageUiState(
     val currentUser: AuthUser? = null,
@@ -50,6 +67,10 @@ data class GarageUiState(
     val serviceRecords: List<ServiceRecord> = emptyList(),
     val workshops: List<WorkshopPartner> = emptyList(),
     val activeBookings: Map<String, ActiveBooking> = emptyMap(),
+    val workshopRecommendations: Map<String, WorkshopServiceRecommendation> = emptyMap(),
+    val servicedComponentUpdates: List<WorkshopServicedComponentUpdate> = emptyList(),
+    val seenHistoryEventIds: Set<String> = emptySet(),
+    val isHistoryTabActive: Boolean = false,
     val feedbackMessage: String? = null,
     val actionErrorMessage: String? = null,
     val onboardingError: String? = null,
@@ -75,6 +96,12 @@ data class GarageUiState(
     val resetCostInput: String = "",
     val resetProviderInput: String = "",
     val resetNotesInput: String = "",
+    // Dialog Edit Komponen
+    val editingComponentId: String? = null,
+    val editComponentName: String = "",
+    val editComponentIntervalKm: String = "",
+    val editComponentLastServiceKm: String = "",
+    val editComponentError: String? = null,
     // Sheet Tambah Catatan Servis Manual (Tab Riwayat)
     val isAddHistorySheetOpen: Boolean = false,
     val manualServiceType: String = "",
@@ -86,9 +113,25 @@ data class GarageUiState(
     val manualHistoryError: String? = null,
     // Sheet Booking Servis (Tab Bengkel)
     val bookingWorkshop: WorkshopPartner? = null,
+    val bookingRecommendations: List<BookingServiceRecommendation> = emptyList(),
+    val selectedRecommendationIds: Set<String> = emptySet(),
     val selectedPackageIds: Set<String> = emptySet(),
     val bookingCustomNotes: String = "",
+    val bookingScheduledDate: String = LocalDate.now().toString(),
+    val bookingScheduledTime: String = DEFAULT_BOOKING_TIME,
+    val bookingManualTimeMode: Boolean = false,
     val bookingError: String? = null,
+    // Sheet Katalog Barang & Jasa Bengkel & Keranjang per Bengkel (Tab Bengkel)
+    val catalogWorkshop: WorkshopPartner? = null,
+    val catalogItems: List<WorkshopCatalogItem> = emptyList(),
+    val isLoadingCatalog: Boolean = false,
+    val catalogError: String? = null,
+    val catalogOnlyCompatible: Boolean = true,
+    val catalogSelectedCategory: String? = null,
+    val catalogSearchQuery: String = "",
+    val preferredCatalogCategory: String? = null,
+    val cartWorkshopId: String? = null,
+    val cartItems: List<CatalogCartItem> = emptyList(),
 ) {
     val selectedVehicle: Vehicle?
         get() = vehicles.firstOrNull { it.id == selectedVehicleId } ?: vehicles.firstOrNull()
@@ -106,23 +149,227 @@ data class GarageUiState(
             componentReports.firstOrNull { it.component.id == id }
         }
 
+    val editingComponent: VehicleComponent?
+        get() = editingComponentId?.let { id ->
+            components.firstOrNull { it.id == id }
+        }
+
     val attentionCount: Int
         get() = componentReports.count { it.status != ComponentHealthStatus.AMAN }
+
+    /**
+     * Badge angka Tab Kendaraan:
+     * jumlah komponen KRITIS / SEGERA pada motor aktif + 1 jika ada saran mekanik mendekati/melewati target.
+     */
+    val vehicleTabBadgeCount: Int
+        get() {
+            val vehicle = selectedVehicle ?: return 0
+            val componentWarnings = componentReports.count {
+                it.status == ComponentHealthStatus.KRITIS || it.status == ComponentHealthStatus.SEGERA
+            }
+            val rec = activeWorkshopRecommendation
+            val mechanicWarning = if (
+                rec != null &&
+                rec.hasContent &&
+                BookingRecommendationEngine.isMechanicRecommendationDueOrApproaching(rec, vehicle.odometerKm)
+            ) {
+                1
+            } else {
+                0
+            }
+            return componentWarnings + mechanicWarning
+        }
+
+    val allHistoryNotificationEventIds: Set<String>
+        get() = buildSet {
+            servicedComponentUpdates.forEach { update ->
+                val woId = update.workOrderId.trim()
+                if (woId.isNotBlank()) add("wo:$woId")
+            }
+            serviceRecords.forEach { rec ->
+                if (rec.source == ServiceRecordSource.WORKSHOP_SYNC) {
+                    val key = rec.externalTransactionId?.trim()?.takeIf { it.isNotBlank() } ?: rec.id
+                    if (key.isNotBlank()) add("rec:$key")
+                }
+            }
+        }
+
+    val unseenHistoryEventIds: Set<String>
+        get() = allHistoryNotificationEventIds - seenHistoryEventIds
+
+    val historyTabBadgeCount: Int
+        get() = if (isHistoryTabActive) 0 else unseenHistoryEventIds.size
 
     val totalServiceCost: Long
         get() = serviceRecords.sumOf { it.cost }
 
     val activeBookingForSelectedVehicle: ActiveBooking?
-        get() = selectedVehicle?.id?.let { activeBookings[it] }
+        get() = selectedVehicle?.id
+            ?.let { activeBookings[it] }
+            ?.takeIf { ActiveBookingStatusPolicy.isActive(it.status, it.transactionId) }
+
+    val activeWorkshopRecommendation: WorkshopServiceRecommendation?
+        get() = selectedVehicle?.id?.let { workshopRecommendations[it] }
+
+    val activeVehicleBodyTypeLabel: String
+        get() = selectedVehicle?.let { detectMotorcycleBodyType(it.brand, it.model).label } ?: "Skutik"
+
+    val sparePartRecommendations: List<SparePartRecommendation>
+        get() {
+            val vehicle = selectedVehicle ?: return emptyList()
+            return SparePartRecommendationEngine.buildSparePartRecommendations(
+                vehicle = vehicle,
+                components = components,
+            )
+        }
+
+    val catalogCategories: List<String>
+        get() = SparePartRecommendationEngine.availableCatalogCategories(catalogItems)
+
+    val filteredCatalogItems: List<WorkshopCatalogItem>
+        get() = filterWorkshopCatalog(
+            items = catalogItems,
+            activeBodyTypeLabel = activeVehicleBodyTypeLabel,
+            onlyCompatible = catalogOnlyCompatible,
+            selectedCategory = catalogSelectedCategory,
+            query = catalogSearchQuery,
+            activeVehicleModel = selectedVehicle?.model,
+        )
+
+    val cartTotalQuantity: Int
+        get() = cartItems.sumOf { it.safeQuantity }
+
+    val cartEstimatedTotal: Long
+        get() = cartItems.sumOf { it.subtotal }
+
+    val activeBookingCartItems: List<CatalogCartItem>
+        get() {
+            val targetWorkshopId = bookingWorkshop?.id ?: return emptyList()
+            return if (cartWorkshopId == targetWorkshopId) cartItems else emptyList()
+        }
+
+    fun cartQuantityFor(itemId: String): Int =
+        cartItems.firstOrNull { it.item.id == itemId }?.safeQuantity ?: 0
+
+    fun cartCountForWorkshop(workshopId: String): Int =
+        if (cartWorkshopId == workshopId) cartTotalQuantity else 0
 
     val servicePackages: List<ServicePackage>
-        get() = ComponentHealthCalculator.defaultServicePackages
+        get() = BookingRecommendationEngine.servicePackagesForVehicle(selectedVehicle)
+
+    val additionalServicePackages: List<ServicePackage>
+        get() {
+            val recommendedPackageIds = bookingRecommendations.mapNotNull { it.packageId }.toSet()
+            return servicePackages.filter { it.id !in recommendedPackageIds }
+        }
+
+    /**
+     * Daftar `booking_items` untuk payload booking: HANYA berasal dari Keranjang Katalog Bengkel
+     * agar harga & stok di POS Kasir bengkel 100% akurat.
+     */
+    fun buildStructuredBookingItems(): List<BookingCartItemDto> {
+        val bookingCart = activeBookingCartItems
+        val merged = mutableListOf<BookingCartItemDto>()
+        val seenIds = mutableSetOf<String>()
+
+        bookingCart.forEach { ci ->
+            val idKey = ci.item.id.trim()
+            val cleanedName = ci.item.name.trim()
+            if (cleanedName.isBlank()) return@forEach
+            if (idKey.isNotBlank() && !seenIds.add(idKey)) return@forEach
+            val isService = SparePartRecommendationEngine
+                .resolveDisplayCategory(ci.item)
+                .equals("Jasa", ignoreCase = true)
+            merged.add(
+                BookingCartItemDto(
+                    id = idKey.takeIf { it.isNotBlank() },
+                    name = cleanedName,
+                    qty = ci.safeQuantity,
+                    price = ci.item.sellingPrice.coerceAtLeast(0L),
+                    checked = true,
+                    isService = isService,
+                )
+            )
+        }
+        return merged.toList()
+    }
+
+    /**
+     * Menyusun field `complaint` untuk booking:
+     * - Jika ada rekomendasi KM / layanan non-katalog yang tercentang, dibungkus dengan tag:
+     *   `[Rekomendasi Servis Mengikuti KM Motor (50.800 km): Ganti Oli Mesin, Cek Rantai & Gir]`
+     * - Jika user juga mengetik keluhan tambahan, digabung pada baris berikutnya (`\n`).
+     * - TIDAK pernah menempelkan daftar barang keranjang katalog (`"Keranjang: ..."`).
+     */
+    fun buildBookingComplaintWithRecommendations(): String {
+        val selectedRecs = bookingRecommendations.filter { it.id in selectedRecommendationIds }
+        val coveredPackageIds = selectedRecs.mapNotNull { it.packageId }.toSet()
+        val selectedPkgs = servicePackages.filter {
+            it.id in selectedPackageIds && it.id !in coveredPackageIds
+        }
+
+        val recTitles = buildList {
+            selectedRecs.forEach { rec ->
+                val t = rec.title.trim()
+                if (t.isNotBlank()) add(t)
+            }
+            selectedPkgs.forEach { pkg ->
+                val t = pkg.name.trim()
+                if (t.isNotBlank()) add(t)
+            }
+        }.distinctBy { it.lowercase() }
+
+        val tagLine = if (recTitles.isNotEmpty()) {
+            val kmSuffix = selectedVehicle?.let {
+                " (${BookingRecommendationEngine.formatKmValue(it.odometerKm)})"
+            }.orEmpty()
+            "[Rekomendasi Servis Mengikuti KM Motor$kmSuffix: ${recTitles.joinToString(", ")}]"
+        } else {
+            null
+        }
+
+        val pureNotes = bookingCustomNotes.trim().takeIf { it.isNotBlank() }
+        return listOfNotNull(tagLine, pureNotes).joinToString("\n")
+    }
 
     val bookingEstimate: BookingEstimate
-        get() = ComponentHealthCalculator.calculateBookingEstimate(
-            selectedPackageIds = selectedPackageIds,
-            customNotes = bookingCustomNotes,
-        )
+        get() {
+            val selectedRecs = bookingRecommendations.filter { it.id in selectedRecommendationIds }
+            val coveredPackageIds = selectedRecs.mapNotNull { it.packageId }.toSet()
+            val selectedPkgs = servicePackages.filter {
+                it.id in selectedPackageIds && it.id !in coveredPackageIds
+            }
+            val bookingCart = activeBookingCartItems
+            // Estimasi total biaya murni dari item Keranjang Katalog Bengkel
+            val totalCost = bookingCart.sumOf { it.subtotal }
+            val totalMinutes = selectedRecs.sumOf { it.estimatedMinutes } +
+                selectedPkgs.sumOf { it.estimatedMinutes } +
+                if (bookingCart.isNotEmpty() && selectedRecs.isEmpty() && selectedPkgs.isEmpty()) 30 else 0
+
+            val summaryParts = buildList {
+                val complaintText = buildBookingComplaintWithRecommendations()
+                if (complaintText.isNotBlank()) {
+                    add(complaintText)
+                }
+                if (bookingCart.isNotEmpty()) {
+                    val cartNames = bookingCart.joinToString(", ") { ci ->
+                        if (ci.safeQuantity > 1) "${ci.item.name} (${ci.safeQuantity}x)" else ci.item.name
+                    }
+                    add(cartNames)
+                }
+            }
+
+            return BookingEstimate(
+                selectedCount = selectedRecs.size + selectedPkgs.size + bookingCart.sumOf { it.safeQuantity },
+                totalEstimatedCost = totalCost,
+                totalEstimatedMinutes = totalMinutes,
+                summaryText = summaryParts.joinToString(" • "),
+            )
+        }
+
+    companion object {
+        const val DEFAULT_BOOKING_TIME = "09:00"
+    }
 }
 
 class GarageViewModel(
@@ -134,8 +381,10 @@ class GarageViewModel(
     val uiState: StateFlow<GarageUiState> = _uiState.asStateFlow()
 
     private var loadJob: Job? = null
+    private var bookingRefreshJob: Job? = null
     private var actionJob: Job? = null
     private var syncJob: Job? = null
+    private var catalogJob: Job? = null
 
     init {
         preferencesStore?.let { store ->
@@ -146,9 +395,33 @@ class GarageViewModel(
                             reminderEnabled = prefs.reminderEnabled,
                             reminderThresholdPercent = prefs.reminderThresholdPercent,
                             lastSyncedAtMillis = prefs.lastSyncedAtMillis,
+                            seenHistoryEventIds = it.seenHistoryEventIds + prefs.seenHistoryEventIds,
                         )
                     }
                 }
+            }
+        }
+    }
+
+    fun setHistoryTabActive(active: Boolean) {
+        _uiState.update { it.copy(isHistoryTabActive = active) }
+        if (active) {
+            markHistoryTabViewed()
+        }
+    }
+
+    fun markHistoryTabViewed() {
+        val currentEventIds = _uiState.value.allHistoryNotificationEventIds
+        if (currentEventIds.isEmpty()) return
+        val newIds = currentEventIds - _uiState.value.seenHistoryEventIds
+        if (newIds.isEmpty()) return
+
+        _uiState.update { state ->
+            state.copy(seenHistoryEventIds = state.seenHistoryEventIds + currentEventIds)
+        }
+        preferencesStore?.let { store ->
+            viewModelScope.launch {
+                runCatching { store.markHistoryEventsSeen(currentEventIds) }
             }
         }
     }
@@ -205,27 +478,47 @@ class GarageViewModel(
                 val activeId = _uiState.value.selectedVehicleId
                     ?.takeIf { id -> vehicles.any { it.id == id } }
                     ?: vehicles.firstOrNull()?.id
+                val activeVehicle = vehicles.firstOrNull { it.id == activeId }
 
-                val components = activeId?.let { repository.getComponents(it) }.orEmpty()
+                val rawComponents = activeId?.let { repository.getComponents(it) }.orEmpty()
                 val records = activeId?.let { repository.getServiceRecords(it) }.orEmpty()
                 val workshopsResult = repository.getWorkshopPartners()
                 val bookings = repository.getActiveBookings(user.id, vehicles)
+                val recommendations = loadWorkshopRecommendationsSafe()
+                val servicedUpdates = loadWorkshopServicedComponentUpdatesSafe()
+                val (syncedComponents, bumpedOdometer) = normalizeAndSyncComponentsForVehicle(
+                    vehicle = activeVehicle,
+                    rawComponents = rawComponents,
+                    updates = servicedUpdates,
+                )
+                val syncedVehicles = applyOdometerBumpToVehicles(vehicles, activeId, bumpedOdometer)
 
                 _uiState.update {
-                    it.copy(
+                    val nextState = it.copy(
                         currentUser = user,
                         hasLoadedInitialVehicles = true,
                         loadedUserId = user.id,
                         isLoadingInitial = false,
                         initialLoadError = null,
-                        vehicles = vehicles,
+                        vehicles = syncedVehicles,
                         selectedVehicleId = activeId,
-                        components = components,
+                        components = syncedComponents,
                         serviceRecords = records,
                         workshops = workshopsResult.workshops,
                         isWorkshopsFallback = workshopsResult.isFallback,
-                        activeBookings = bookings,
+                        activeBookings = bookings.filterValues { booking ->
+                            ActiveBookingStatusPolicy.isActive(booking.status, booking.transactionId)
+                        },
+                        workshopRecommendations = recommendations,
+                        servicedComponentUpdates = servicedUpdates,
                     )
+                    if (nextState.isHistoryTabActive) {
+                        nextState.copy(
+                            seenHistoryEventIds = nextState.seenHistoryEventIds + nextState.allHistoryNotificationEventIds,
+                        )
+                    } else {
+                        nextState
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -255,25 +548,45 @@ class GarageViewModel(
                     ?.takeIf { id -> vehicles.any { it.id == id } }
                     ?: _uiState.value.selectedVehicleId?.takeIf { id -> vehicles.any { it.id == id } }
                     ?: vehicles.firstOrNull()?.id
+                val activeVehicle = vehicles.firstOrNull { it.id == activeId }
 
-                val components = activeId?.let { repository.getComponents(it) }.orEmpty()
+                val rawComponents = activeId?.let { repository.getComponents(it) }.orEmpty()
                 val records = activeId?.let { repository.getServiceRecords(it) }.orEmpty()
                 val workshopsResult = repository.getWorkshopPartners()
                 val bookings = repository.getActiveBookings(user.id, vehicles)
+                val recommendations = loadWorkshopRecommendationsSafe()
+                val servicedUpdates = loadWorkshopServicedComponentUpdatesSafe()
+                val (syncedComponents, bumpedOdometer) = normalizeAndSyncComponentsForVehicle(
+                    vehicle = activeVehicle,
+                    rawComponents = rawComponents,
+                    updates = servicedUpdates,
+                )
+                val syncedVehicles = applyOdometerBumpToVehicles(vehicles, activeId, bumpedOdometer)
 
                 _uiState.update {
-                    it.copy(
+                    val nextState = it.copy(
                         hasLoadedInitialVehicles = true,
                         loadedUserId = user.id,
                         isRefreshing = false,
-                        vehicles = vehicles,
+                        vehicles = syncedVehicles,
                         selectedVehicleId = activeId,
-                        components = components,
+                        components = syncedComponents,
                         serviceRecords = records,
                         workshops = workshopsResult.workshops,
                         isWorkshopsFallback = workshopsResult.isFallback,
-                        activeBookings = bookings,
+                        activeBookings = bookings.filterValues { booking ->
+                            ActiveBookingStatusPolicy.isActive(booking.status, booking.transactionId)
+                        },
+                        workshopRecommendations = recommendations,
+                        servicedComponentUpdates = servicedUpdates,
                     )
+                    if (nextState.isHistoryTabActive) {
+                        nextState.copy(
+                            seenHistoryEventIds = nextState.seenHistoryEventIds + nextState.allHistoryNotificationEventIds,
+                        )
+                    } else {
+                        nextState
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -289,6 +602,161 @@ class GarageViewModel(
                 }
             }
         }
+    }
+
+    fun refreshActiveBookingsSilently() {
+        val current = _uiState.value
+        val user = current.currentUser ?: return
+        val existingVehicles = current.vehicles
+        if (existingVehicles.isEmpty()) return
+        if (bookingRefreshJob?.isActive == true) return
+
+        bookingRefreshJob = viewModelScope.launch {
+            try {
+                // Segarkan daftar kendaraan (termasuk odometerKm terbaru dari trigger bengkel),
+                // booking aktif, rekomendasi mekanik, dan komponen yang sudah diservis secara senyap.
+                val latestVehicles = runCatching { repository.getVehicles(user.id) }
+                    .getOrNull()
+                    ?.takeIf { it.isNotEmpty() }
+                val effectiveVehicles = latestVehicles ?: existingVehicles
+
+                val latestBookings = runCatching {
+                    repository.getActiveBookings(user.id, effectiveVehicles)
+                        .filterValues { booking ->
+                            ActiveBookingStatusPolicy.isActive(booking.status, booking.transactionId)
+                        }
+                }.getOrNull()
+
+                val latestRecommendations = runCatching {
+                    repository.getWorkshopServiceRecommendations().associateBy { it.vehicleId }
+                }.getOrNull()
+
+                val latestServicedUpdates = runCatching {
+                    repository.getWorkshopServicedComponentUpdates()
+                }.getOrNull()
+
+                val nextSelectedId = _uiState.value.selectedVehicleId
+                    ?.takeIf { id -> effectiveVehicles.any { it.id == id } }
+                    ?: effectiveVehicles.firstOrNull()?.id
+                val activeVehicle = effectiveVehicles.firstOrNull { it.id == nextSelectedId }
+
+                val currentComponents = if (activeVehicle != null) {
+                    runCatching { repository.getComponents(activeVehicle.id) }
+                        .getOrNull()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: _uiState.value.components
+                } else {
+                    _uiState.value.components
+                }
+
+                val effectiveUpdates = latestServicedUpdates ?: _uiState.value.servicedComponentUpdates
+                val (syncedComponents, bumpedOdometer) = normalizeAndSyncComponentsForVehicle(
+                    vehicle = activeVehicle,
+                    rawComponents = currentComponents,
+                    updates = effectiveUpdates,
+                )
+
+                _uiState.update { state ->
+                    val baseVehicles = latestVehicles ?: state.vehicles
+                    val resolvedSelectedId = state.selectedVehicleId
+                        ?.takeIf { id -> baseVehicles.any { it.id == id } }
+                        ?: baseVehicles.firstOrNull()?.id
+                    val nextVehicles = applyOdometerBumpToVehicles(baseVehicles, resolvedSelectedId, bumpedOdometer)
+                    val nextState = state.copy(
+                        vehicles = nextVehicles,
+                        selectedVehicleId = resolvedSelectedId,
+                        components = syncedComponents,
+                        activeBookings = latestBookings ?: state.activeBookings,
+                        workshopRecommendations = latestRecommendations ?: state.workshopRecommendations,
+                        servicedComponentUpdates = effectiveUpdates,
+                    )
+                    if (nextState.isHistoryTabActive) {
+                        nextState.copy(
+                            seenHistoryEventIds = nextState.seenHistoryEventIds + nextState.allHistoryNotificationEventIds,
+                        )
+                    } else {
+                        nextState
+                    }
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Silent foreground sync: jangan ganggu UI jika sementara offline
+            }
+        }
+    }
+
+    private suspend fun loadWorkshopRecommendationsSafe(): Map<String, WorkshopServiceRecommendation> =
+        try {
+            repository.getWorkshopServiceRecommendations().associateBy { it.vehicleId }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emptyMap()
+        }
+
+    private suspend fun loadWorkshopServicedComponentUpdatesSafe(): List<WorkshopServicedComponentUpdate> =
+        try {
+            repository.getWorkshopServicedComponentUpdates()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+    private fun applyOdometerBumpToVehicles(
+        vehicles: List<Vehicle>,
+        targetVehicleId: String?,
+        bumpedOdometerKm: Int?,
+    ): List<Vehicle> {
+        if (targetVehicleId == null || bumpedOdometerKm == null) return vehicles
+        return vehicles.map { vehicle ->
+            if (vehicle.id == targetVehicleId && bumpedOdometerKm > vehicle.odometerKm) {
+                vehicle.copy(odometerKm = bumpedOdometerKm)
+            } else {
+                vehicle
+            }
+        }
+    }
+
+    private suspend fun normalizeAndSyncComponentsForVehicle(
+        vehicle: Vehicle?,
+        rawComponents: List<VehicleComponent>,
+        updates: List<WorkshopServicedComponentUpdate>,
+    ): Pair<List<VehicleComponent>, Int?> {
+        if (vehicle == null || rawComponents.isEmpty()) return rawComponents to null
+
+        // 1. Auto-koreksi nama komponen lama sesuai tipe motor (mis. WR 155: CVT -> Rantai & Gir)
+        val normDiff = diffComponentsForBodyType(vehicle, rawComponents)
+        if (normDiff.hasChanges) {
+            normDiff.renamedComponents.forEach { renamed ->
+                runCatching { repository.updateComponent(renamed) }
+            }
+            normDiff.removedComponentIds.forEach { removedId ->
+                runCatching { repository.deleteComponent(removedId) }
+            }
+        }
+
+        // 2. Auto-update komponen berdasarkan Work Order selesai milik kendaraan ini (via vehicleId / plat)
+        val vehicleUpdates = updates.filter { update ->
+            isServicedUpdateForVehicle(update, vehicle)
+        }
+        val syncDiff = applyServicedComponentsWithDiff(
+            components = normDiff.normalized,
+            updates = vehicleUpdates,
+        )
+        if (syncDiff.hasChanges) {
+            syncDiff.changedComponents.forEach { updated ->
+                runCatching { repository.updateComponent(updated) }
+            }
+        }
+
+        val bumpedOdo = syncDiff.maxAppliedOdometerKm?.takeIf { it > vehicle.odometerKm }
+        if (bumpedOdo != null) {
+            runCatching { repository.updateOdometer(vehicle.id, bumpedOdo) }
+        }
+
+        return syncDiff.updatedComponents to bumpedOdo
     }
 
     fun clearFeedback() {
@@ -327,12 +795,19 @@ class GarageViewModel(
         loadJob?.cancel()
         loadJob = viewModelScope.launch {
             try {
-                val components = repository.getComponents(vehicleId)
+                val vehicle = _uiState.value.vehicles.firstOrNull { it.id == vehicleId }
+                val rawComponents = repository.getComponents(vehicleId)
                 val records = repository.getServiceRecords(vehicleId)
-                _uiState.update {
-                    it.copy(
+                val (syncedComponents, bumpedOdometer) = normalizeAndSyncComponentsForVehicle(
+                    vehicle = vehicle,
+                    rawComponents = rawComponents,
+                    updates = _uiState.value.servicedComponentUpdates,
+                )
+                _uiState.update { state ->
+                    state.copy(
                         isRefreshing = false,
-                        components = components,
+                        vehicles = applyOdometerBumpToVehicles(state.vehicles, vehicleId, bumpedOdometer),
+                        components = syncedComponents,
                         serviceRecords = records,
                     )
                 }
@@ -402,6 +877,7 @@ class GarageViewModel(
                 val records = repository.getServiceRecords(created.id)
                 val workshopsResult = repository.getWorkshopPartners()
                 val bookings = repository.getActiveBookings(user.id, vehicles)
+                val recommendations = loadWorkshopRecommendationsSafe()
 
                 _uiState.update {
                     it.copy(
@@ -415,7 +891,10 @@ class GarageViewModel(
                         serviceRecords = records,
                         workshops = workshopsResult.workshops,
                         isWorkshopsFallback = workshopsResult.isFallback,
-                        activeBookings = bookings,
+                        activeBookings = bookings.filterValues { booking ->
+                            ActiveBookingStatusPolicy.isActive(booking.status, booking.transactionId)
+                        },
+                        workshopRecommendations = recommendations,
                         feedbackMessage = "Selamat datang! ${created.fullName} (${created.plateNumber}) tersimpan di garasi.",
                     )
                 }
@@ -541,6 +1020,96 @@ class GarageViewModel(
         }
     }
 
+    // --- HAPUS MOTOR ---
+
+    fun deleteVehicle(vehicleId: String) {
+        if (actionJob?.isActive == true) return
+        val current = _uiState.value
+        val user = current.currentUser ?: return
+        val target = current.vehicles.firstOrNull { it.id == vehicleId } ?: return
+
+        _uiState.update { it.copy(isSubmittingAction = true, actionErrorMessage = null) }
+        actionJob = viewModelScope.launch {
+            try {
+                val result = repository.deleteVehicle(vehicleId = vehicleId, userId = user.id)
+                if (result.isFailure) {
+                    val err = result.exceptionOrNull()
+                    _uiState.update {
+                        it.copy(
+                            isSubmittingAction = false,
+                            actionErrorMessage = ErrorMessageMapper.map(
+                                error = err ?: IllegalStateException("Gagal menghapus motor."),
+                                fallback = "Gagal menghapus ${target.fullName}. Silakan coba lagi.",
+                            ),
+                        )
+                    }
+                    return@launch
+                }
+
+                val remainingVehicles = _uiState.value.vehicles.filterNot { it.id == vehicleId }
+                val nextSelectedVehicle = if (_uiState.value.selectedVehicleId == vehicleId) {
+                    remainingVehicles.firstOrNull()
+                } else {
+                    remainingVehicles.firstOrNull { it.id == _uiState.value.selectedVehicleId }
+                        ?: remainingVehicles.firstOrNull()
+                }
+
+                val nextComponents: List<VehicleComponent>
+                val nextRecords: List<ServiceRecord>
+                var bumpedOdo: Int? = null
+                if (nextSelectedVehicle != null) {
+                    val rawComps = runCatching { repository.getComponents(nextSelectedVehicle.id) }
+                        .getOrDefault(emptyList())
+                    val (synced, odo) = normalizeAndSyncComponentsForVehicle(
+                        vehicle = nextSelectedVehicle,
+                        rawComponents = rawComps,
+                        updates = _uiState.value.servicedComponentUpdates,
+                    )
+                    nextComponents = synced
+                    bumpedOdo = odo
+                    nextRecords = runCatching { repository.getServiceRecords(nextSelectedVehicle.id) }
+                        .getOrDefault(emptyList())
+                } else {
+                    nextComponents = emptyList()
+                    nextRecords = emptyList()
+                }
+
+                val finalVehicles = applyOdometerBumpToVehicles(
+                    vehicles = remainingVehicles,
+                    targetVehicleId = nextSelectedVehicle?.id,
+                    bumpedOdometerKm = bumpedOdo,
+                )
+
+                _uiState.update { state ->
+                    state.copy(
+                        isSubmittingAction = false,
+                        vehicles = finalVehicles,
+                        selectedVehicleId = nextSelectedVehicle?.id,
+                        components = nextComponents,
+                        serviceRecords = nextRecords,
+                        selectedComponentIdForSheet = null,
+                        editingComponentId = null,
+                        activeBookings = state.activeBookings - vehicleId,
+                        workshopRecommendations = state.workshopRecommendations - vehicleId,
+                        feedbackMessage = "Motor berhasil dihapus",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isSubmittingAction = false,
+                        actionErrorMessage = ErrorMessageMapper.map(
+                            error = e,
+                            fallback = "Gagal menghapus motor. Silakan coba lagi.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
     // --- UPDATE KM ODOMETER ---
 
     fun openUpdateKmDialog() {
@@ -628,6 +1197,118 @@ class GarageViewModel(
     fun closeComponentDetailSheet() {
         if (_uiState.value.isSubmittingAction) return
         _uiState.update { it.copy(selectedComponentIdForSheet = null) }
+    }
+
+    // --- EDIT KOMPONEN (NAMA, INTERVAL KM, KM SERVIS TERAKHIR) ---
+
+    fun openEditComponentDialog(componentId: String) {
+        val target = _uiState.value.components.firstOrNull { it.id == componentId } ?: return
+        _uiState.update {
+            it.copy(
+                selectedComponentIdForSheet = null,
+                editingComponentId = target.id,
+                editComponentName = target.name,
+                editComponentIntervalKm = target.intervalKm.toString(),
+                editComponentLastServiceKm = target.lastServiceKm.toString(),
+                editComponentError = null,
+            )
+        }
+    }
+
+    fun closeEditComponentDialog() {
+        if (_uiState.value.isSubmittingAction) return
+        _uiState.update {
+            it.copy(
+                editingComponentId = null,
+                editComponentError = null,
+            )
+        }
+    }
+
+    fun updateEditComponentName(value: String) {
+        _uiState.update { it.copy(editComponentName = value.take(50), editComponentError = null) }
+    }
+
+    fun updateEditComponentIntervalKm(value: String) {
+        _uiState.update {
+            it.copy(
+                editComponentIntervalKm = value.filter { ch -> ch.isDigit() }.take(7),
+                editComponentError = null,
+            )
+        }
+    }
+
+    fun updateEditComponentLastServiceKm(value: String) {
+        _uiState.update {
+            it.copy(
+                editComponentLastServiceKm = value.filter { ch -> ch.isDigit() }.take(7),
+                editComponentError = null,
+            )
+        }
+    }
+
+    fun submitEditComponent() {
+        if (actionJob?.isActive == true) return
+        val current = _uiState.value
+        val existing = current.editingComponent ?: return
+
+        val trimmedName = current.editComponentName.trim()
+        val parsedIntervalKm = current.editComponentIntervalKm.toIntOrNull()
+        val parsedLastServiceKm = current.editComponentLastServiceKm.toIntOrNull()
+
+        if (trimmedName.isBlank()) {
+            _uiState.update { it.copy(editComponentError = "Nama komponen wajib diisi.") }
+            return
+        }
+        if (parsedIntervalKm == null || parsedIntervalKm <= 0) {
+            _uiState.update { it.copy(editComponentError = "Interval servis harus angka lebih dari 0 km.") }
+            return
+        }
+        if (parsedLastServiceKm == null || parsedLastServiceKm < 0) {
+            _uiState.update { it.copy(editComponentError = "KM servis terakhir wajib berupa angka ≥ 0.") }
+            return
+        }
+
+        val updatedComponent = existing.copy(
+            name = trimmedName,
+            intervalKm = parsedIntervalKm,
+            lastServiceKm = parsedLastServiceKm,
+            lastServiceDateMillis = if (parsedLastServiceKm > existing.lastServiceKm) {
+                System.currentTimeMillis()
+            } else {
+                existing.lastServiceDateMillis
+            },
+        )
+
+        _uiState.update { it.copy(isSubmittingAction = true, editComponentError = null) }
+        actionJob = viewModelScope.launch {
+            try {
+                val saved = repository.updateComponent(updatedComponent)
+                _uiState.update { state ->
+                    state.copy(
+                        isSubmittingAction = false,
+                        editingComponentId = null,
+                        editComponentError = null,
+                        components = state.components.map { comp ->
+                            if (comp.id == saved.id) saved else comp
+                        },
+                        feedbackMessage = "Komponen \"${saved.name}\" berhasil diperbarui.",
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isSubmittingAction = false,
+                        editComponentError = ErrorMessageMapper.map(
+                            error = e,
+                            fallback = "Gagal menyimpan perubahan komponen.",
+                        ),
+                    )
+                }
+            }
+        }
     }
 
     fun updateResetCostInput(value: String) {
@@ -808,10 +1489,31 @@ class GarageViewModel(
             try {
                 val result = repository.syncWorkshopTransactions(vehicle)
                 val updatedRecords = repository.getServiceRecords(vehicle.id)
+                val updatedComponents = runCatching { repository.getComponents(vehicle.id) }.getOrNull()
+                val currentState = _uiState.value
+                val latestBookings = currentState.currentUser?.let { user ->
+                    runCatching {
+                        repository.getActiveBookings(user.id, currentState.vehicles)
+                            .filterValues { booking ->
+                                ActiveBookingStatusPolicy.isActive(booking.status, booking.transactionId)
+                            }
+                    }.getOrNull()
+                }
+                val latestRecommendations = runCatching {
+                    repository.getWorkshopServiceRecommendations().associateBy { it.vehicleId }
+                }.getOrNull()
+
+                val resetSuffix = if (result.resetComponentNames.isNotEmpty()) {
+                    " Komponen diperbarui: ${result.resetComponentNames.joinToString(", ")}."
+                } else {
+                    ""
+                }
 
                 val message = when {
                     result.newlySyncedCount > 0 ->
-                        "${result.newlySyncedCount} nota bengkel baru untuk ${vehicle.plateNumber} berhasil disinkronkan!"
+                        "${result.newlySyncedCount} nota bengkel baru untuk ${vehicle.plateNumber} berhasil disinkronkan!$resetSuffix"
+                    result.backfilledCount > 0 ->
+                        "Detail mekanik pada ${result.backfilledCount} nota bengkel untuk ${vehicle.plateNumber} berhasil dilengkapi!"
                     result.matchedTransactionCount > 0 ->
                         "Semua nota bengkel (${result.matchedTransactionCount}) untuk ${vehicle.plateNumber} sudah terbaru."
                     else ->
@@ -821,7 +1523,10 @@ class GarageViewModel(
                 _uiState.update {
                     it.copy(
                         isSyncingReceipts = false,
+                        components = updatedComponents ?: it.components,
                         serviceRecords = updatedRecords,
+                        activeBookings = latestBookings ?: it.activeBookings,
+                        workshopRecommendations = latestRecommendations ?: it.workshopRecommendations,
                         feedbackMessage = message,
                     )
                 }
@@ -841,22 +1546,293 @@ class GarageViewModel(
         }
     }
 
-    // --- TAB 3: BOOKING BENGKEL MITRA ---
+    // --- TAB 3: KATALOG BARANG & JASA BENGKEL ---
 
-    fun openBookingSheet(workshop: WorkshopPartner) {
+    fun setPreferredCatalogCategory(category: String?) {
+        val cleaned = category?.trim()?.takeIf { it.isNotBlank() && !it.equals("Semua", ignoreCase = true) }
+        _uiState.update { it.copy(preferredCatalogCategory = cleaned) }
+    }
+
+    fun clearPreferredCatalogCategory() {
+        _uiState.update { it.copy(preferredCatalogCategory = null) }
+    }
+
+    fun openWorkshopCatalog(workshop: WorkshopPartner) {
+        catalogJob?.cancel()
+        val initialCategory = _uiState.value.preferredCatalogCategory
+        _uiState.update { state ->
+            // Keranjang bersifat per bengkel: otomatis reset jika berpindah ke bengkel berbeda
+            val keepCart = state.cartWorkshopId == workshop.id
+            state.copy(
+                catalogWorkshop = workshop,
+                catalogItems = emptyList(),
+                isLoadingCatalog = true,
+                catalogError = null,
+                catalogOnlyCompatible = true,
+                catalogSelectedCategory = initialCategory,
+                catalogSearchQuery = "",
+                cartWorkshopId = if (keepCart) state.cartWorkshopId else null,
+                cartItems = if (keepCart) state.cartItems else emptyList(),
+            )
+        }
+        catalogJob = viewModelScope.launch {
+            try {
+                val items = repository.getWorkshopPublicCatalog(workshop.id)
+                if (_uiState.value.catalogWorkshop?.id != workshop.id) return@launch
+                _uiState.update {
+                    it.copy(
+                        catalogItems = items,
+                        isLoadingCatalog = false,
+                        catalogError = null,
+                    )
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                if (_uiState.value.catalogWorkshop?.id != workshop.id) return@launch
+                _uiState.update {
+                    it.copy(
+                        isLoadingCatalog = false,
+                        catalogError = ErrorMessageMapper.map(
+                            error = e,
+                            fallback = "Gagal memuat katalog barang bengkel. Silakan coba lagi.",
+                        ),
+                    )
+                }
+            }
+        }
+    }
+
+    fun closeWorkshopCatalog() {
+        catalogJob?.cancel()
+        catalogJob = null
         _uiState.update {
             it.copy(
-                bookingWorkshop = workshop,
-                selectedPackageIds = emptySet(),
-                bookingCustomNotes = "",
+                catalogWorkshop = null,
+                isLoadingCatalog = false,
+                catalogError = null,
+            )
+        }
+    }
+
+    fun toggleCatalogOnlyCompatible(onlyCompatible: Boolean) {
+        _uiState.update { it.copy(catalogOnlyCompatible = onlyCompatible) }
+    }
+
+    fun selectCatalogCategory(category: String?) {
+        val normalized = category?.trim()?.takeIf { it.isNotBlank() && !it.equals("Semua", ignoreCase = true) }
+        _uiState.update { it.copy(catalogSelectedCategory = normalized) }
+    }
+
+    fun updateCatalogSearchQuery(query: String) {
+        _uiState.update { it.copy(catalogSearchQuery = query.take(80)) }
+    }
+
+    fun resetCatalogFilters() {
+        _uiState.update {
+            it.copy(
+                catalogOnlyCompatible = false,
+                catalogSelectedCategory = null,
+                catalogSearchQuery = "",
+            )
+        }
+    }
+
+    fun addToCatalogCart(workshopId: String, item: WorkshopCatalogItem) {
+        if (!item.isOrderable) return
+        _uiState.update { state ->
+            val baseList = if (state.cartWorkshopId == workshopId) {
+                state.cartItems.toMutableList()
+            } else {
+                mutableListOf()
+            }
+            val existingIdx = baseList.indexOfFirst { it.item.id == item.id }
+            if (existingIdx >= 0) {
+                val existing = baseList[existingIdx]
+                val isService = isServiceCatalogItem(existing.item)
+                val maxQty = if (isService || existing.item.stockQty <= 0) 99 else existing.item.stockQty
+                if (existing.safeQuantity < maxQty) {
+                    baseList[existingIdx] = existing.copy(
+                        item = item,
+                        quantity = existing.safeQuantity + 1,
+                    )
+                }
+            } else {
+                baseList.add(CatalogCartItem(item = item, quantity = 1))
+            }
+            state.copy(
+                cartWorkshopId = workshopId,
+                cartItems = baseList.toList(),
                 bookingError = null,
             )
         }
     }
 
+    fun incrementCartItem(itemId: String) {
+        _uiState.update { state ->
+            val idx = state.cartItems.indexOfFirst { it.item.id == itemId }
+            if (idx < 0) return@update state
+            val currentItem = state.cartItems[idx]
+            val isService = isServiceCatalogItem(currentItem.item)
+            val maxQty = if (isService || currentItem.item.stockQty <= 0) 99 else currentItem.item.stockQty
+            if (currentItem.safeQuantity >= maxQty) return@update state
+
+            val updated = state.cartItems.toMutableList()
+            updated[idx] = currentItem.copy(quantity = currentItem.safeQuantity + 1)
+            state.copy(cartItems = updated.toList(), bookingError = null)
+        }
+    }
+
+    fun decrementCartItem(itemId: String) {
+        _uiState.update { state ->
+            val idx = state.cartItems.indexOfFirst { it.item.id == itemId }
+            if (idx < 0) return@update state
+            val currentItem = state.cartItems[idx]
+            val updated = state.cartItems.toMutableList()
+            if (currentItem.safeQuantity <= 1) {
+                updated.removeAt(idx)
+            } else {
+                updated[idx] = currentItem.copy(quantity = currentItem.safeQuantity - 1)
+            }
+            state.copy(
+                cartWorkshopId = if (updated.isEmpty()) null else state.cartWorkshopId,
+                cartItems = updated.toList(),
+                bookingError = null,
+            )
+        }
+    }
+
+    fun removeCartItem(itemId: String) {
+        _uiState.update { state ->
+            val updated = state.cartItems.filterNot { it.item.id == itemId }
+            state.copy(
+                cartWorkshopId = if (updated.isEmpty()) null else state.cartWorkshopId,
+                cartItems = updated,
+                bookingError = null,
+            )
+        }
+    }
+
+    fun clearCatalogCart() {
+        _uiState.update {
+            it.copy(
+                cartWorkshopId = null,
+                cartItems = emptyList(),
+            )
+        }
+    }
+
+    fun proceedCatalogCartToBooking(
+        workshop: WorkshopPartner,
+        today: LocalDate = LocalDate.now(),
+    ) {
+        closeWorkshopCatalog()
+        openBookingSheet(workshop = workshop, today = today)
+    }
+
+    fun openBookingFromCatalogItem(workshop: WorkshopPartner, item: WorkshopCatalogItem) {
+        addToCatalogCart(workshopId = workshop.id, item = item)
+        closeWorkshopCatalog()
+        openBookingSheet(workshop)
+        val noteLine = "Minta item katalog: ${item.name}"
+        _uiState.update { state ->
+            val combinedNotes = if (state.bookingCustomNotes.isBlank()) {
+                noteLine
+            } else {
+                "${state.bookingCustomNotes}; $noteLine"
+            }.take(200)
+            state.copy(bookingCustomNotes = combinedNotes, bookingError = null)
+        }
+    }
+
+    private fun isServiceCatalogItem(item: WorkshopCatalogItem): Boolean =
+        SparePartRecommendationEngine.resolveDisplayCategory(item).equals("Jasa", ignoreCase = true)
+
+    // --- TAB 3: BOOKING BENGKEL MITRA ---
+
+    fun openBookingSheet(
+        workshop: WorkshopPartner,
+        today: LocalDate = LocalDate.now(),
+    ) {
+        val current = _uiState.value
+        val vehicle = current.selectedVehicle
+        val recommendations = if (vehicle != null) {
+            BookingRecommendationEngine.buildBookingRecommendations(
+                vehicle = vehicle,
+                components = current.components,
+                workshopRecommendation = current.activeWorkshopRecommendation,
+                today = today,
+            )
+        } else {
+            emptyList()
+        }
+        val preselectedIds = recommendations
+            .filter { it.isPreselected }
+            .map { it.id }
+            .toSet()
+
+        _uiState.update {
+            it.copy(
+                bookingWorkshop = workshop,
+                bookingRecommendations = recommendations,
+                selectedRecommendationIds = preselectedIds,
+                selectedPackageIds = emptySet(),
+                bookingCustomNotes = "",
+                bookingScheduledDate = today.toString(),
+                bookingScheduledTime = GarageUiState.DEFAULT_BOOKING_TIME,
+                bookingManualTimeMode = false,
+                bookingError = null,
+            )
+        }
+    }
+
+    fun updateBookingScheduledDate(isoDate: String) {
+        _uiState.update { it.copy(bookingScheduledDate = isoDate.trim().take(10), bookingError = null) }
+    }
+
+    fun updateBookingScheduledTime(value: String) {
+        val cleaned = value.filter { it.isDigit() || it == ':' }.take(5)
+        _uiState.update { it.copy(bookingScheduledTime = cleaned, bookingError = null) }
+    }
+
+    fun toggleBookingManualTimeMode(enabled: Boolean) {
+        _uiState.update { it.copy(bookingManualTimeMode = enabled, bookingError = null) }
+    }
+
+    fun openBookingFromRecommendation(recommendation: WorkshopServiceRecommendation) {
+        val workshops = _uiState.value.workshops
+        val matched = recommendation.workshopId?.let { id ->
+            workshops.firstOrNull { it.id == id }
+        } ?: recommendation.workshopName?.let { name ->
+            workshops.firstOrNull { it.name.equals(name, ignoreCase = true) }
+        }
+        if (matched != null) {
+            openBookingSheet(matched)
+        }
+    }
+
     fun closeBookingSheet() {
         if (_uiState.value.isSubmittingAction) return
-        _uiState.update { it.copy(bookingWorkshop = null, bookingError = null) }
+        _uiState.update {
+            it.copy(
+                bookingWorkshop = null,
+                bookingRecommendations = emptyList(),
+                selectedRecommendationIds = emptySet(),
+                selectedPackageIds = emptySet(),
+                bookingError = null,
+            )
+        }
+    }
+
+    fun toggleBookingRecommendation(recommendationId: String) {
+        _uiState.update { state ->
+            val updated = if (recommendationId in state.selectedRecommendationIds) {
+                state.selectedRecommendationIds - recommendationId
+            } else {
+                state.selectedRecommendationIds + recommendationId
+            }
+            state.copy(selectedRecommendationIds = updated, bookingError = null)
+        }
     }
 
     fun toggleServicePackage(packageId: String) {
@@ -881,30 +1857,63 @@ class GarageViewModel(
         val vehicle = current.selectedVehicle ?: return
         val workshop = current.bookingWorkshop ?: return
         val estimate = current.bookingEstimate
+        val complaintWithTag = current.buildBookingComplaintWithRecommendations()
+        val catalogBookingItems = current.buildStructuredBookingItems()
 
-        if (estimate.summaryText.isBlank()) {
-            _uiState.update { it.copy(bookingError = "Pilih minimal 1 paket servis atau tulis keluhan.") }
+        if (complaintWithTag.isBlank() && catalogBookingItems.isEmpty()) {
+            _uiState.update { it.copy(bookingError = "Pilih minimal 1 paket/item servis atau tulis keluhan.") }
             return
         }
+
+        val cleanedScheduledDate = current.bookingScheduledDate.trim().takeIf { it.isNotBlank() }
+        if (cleanedScheduledDate != null && runCatching { LocalDate.parse(cleanedScheduledDate) }.isFailure) {
+            _uiState.update { it.copy(bookingError = "Format tanggal jadwal servis tidak valid (YYYY-MM-DD).") }
+            return
+        }
+
+        val cleanedScheduledTime = current.bookingScheduledTime.trim().takeIf { it.isNotBlank() }
+        if (cleanedScheduledTime != null && !BOOKING_TIME_REGEX.matches(cleanedScheduledTime)) {
+            _uiState.update { it.copy(bookingError = "Format jam servis tidak valid (contoh: 09:00 atau 14:30).") }
+            return
+        }
+
+        val bookingCartItems = current.activeBookingCartItems
+        val resolvedCatalogTotal = bookingCartItems.sumOf { it.subtotal }.takeIf { it > 0L }
 
         _uiState.update { it.copy(isSubmittingAction = true, bookingError = null) }
         actionJob = viewModelScope.launch {
             try {
+                val bodyTypeLabel = detectMotorcycleBodyType(vehicle.brand, vehicle.model).label
                 val booking = repository.createBooking(
                     userId = user.id,
                     customerName = user.displayName,
                     customerPhone = user.phone,
                     vehicle = vehicle,
                     workshop = workshop,
-                    serviceSummary = estimate.summaryText,
-                    estimatedCost = estimate.totalEstimatedCost,
+                    serviceSummary = complaintWithTag,
+                    estimatedCost = resolvedCatalogTotal ?: 0L,
+                    vehicleBrand = vehicle.brand.trim().takeIf { it.isNotBlank() },
+                    vehicleModel = vehicle.model.trim().takeIf { it.isNotBlank() },
+                    vehicleType = bodyTypeLabel,
+                    odometerKm = vehicle.odometerKm.coerceAtLeast(0),
+                    scheduledDate = cleanedScheduledDate,
+                    scheduledTime = cleanedScheduledTime,
+                    cartItems = bookingCartItems,
+                    bookingItems = catalogBookingItems,
+                    estimatedTotal = resolvedCatalogTotal,
                 )
                 val workshopsResult = repository.getWorkshopPartners()
 
                 _uiState.update { state ->
+                    val shouldClearCart = state.cartWorkshopId == workshop.id
                     state.copy(
                         isSubmittingAction = false,
                         bookingWorkshop = null,
+                        bookingRecommendations = emptyList(),
+                        selectedRecommendationIds = emptySet(),
+                        selectedPackageIds = emptySet(),
+                        cartWorkshopId = if (shouldClearCart) null else state.cartWorkshopId,
+                        cartItems = if (shouldClearCart) emptyList() else state.cartItems,
                         bookingError = null,
                         workshops = workshopsResult.workshops,
                         isWorkshopsFallback = workshopsResult.isFallback,
@@ -968,21 +1977,28 @@ class GarageViewModel(
 
     fun resetForLogout() {
         loadJob?.cancel()
+        bookingRefreshJob?.cancel()
         actionJob?.cancel()
         syncJob?.cancel()
+        catalogJob?.cancel()
         loadJob = null
+        bookingRefreshJob = null
         actionJob = null
         syncJob = null
+        catalogJob = null
         repository.clearLocalCache()
         val currentPrefs = _uiState.value
         _uiState.value = GarageUiState(
             reminderEnabled = currentPrefs.reminderEnabled,
             reminderThresholdPercent = currentPrefs.reminderThresholdPercent,
             lastSyncedAtMillis = currentPrefs.lastSyncedAtMillis,
+            seenHistoryEventIds = currentPrefs.seenHistoryEventIds,
         )
     }
 
     companion object {
+        private val BOOKING_TIME_REGEX = Regex("^([01]?\\d|2[0-3]):[0-5]\\d$")
+
         val Factory: ViewModelProvider.Factory = viewModelFactory {
             initializer {
                 GarageViewModel(SupabaseGarageRepository())

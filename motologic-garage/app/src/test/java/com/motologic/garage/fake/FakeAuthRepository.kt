@@ -23,9 +23,13 @@ class FakeAuthRepository(
     var signUpResult: AuthSignUpResult? = null
     var signInError: Throwable? = null
     var signUpError: Throwable? = null
+    var updatePasswordError: Throwable? = null
 
     var lastRegisteredFullName: String? = null
     var lastRegisteredPhone: String? = null
+    var lastUpdatedPassword: String? = null
+    var updatePasswordCalls: Int = 0
+        private set
     var signOutCalls: Int = 0
         private set
 
@@ -53,6 +57,13 @@ class FakeAuthRepository(
                 phone = phone,
             )
         )
+    }
+
+    override suspend fun updatePassword(newPassword: String): Result<Unit> {
+        updatePasswordCalls++
+        updatePasswordError?.let { return Result.failure(it) }
+        lastUpdatedPassword = newPassword
+        return Result.success(Unit)
     }
 
     override suspend fun signOutSafely() {

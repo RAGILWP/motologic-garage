@@ -113,6 +113,12 @@ data class GarageServiceRecordDto(
     val source: String = ServiceRecordSource.MANUAL.dbValue,
     @SerialName("external_transaction_id")
     val externalTransactionId: String? = null,
+    @SerialName("complaint")
+    val complaint: String? = null,
+    @SerialName("mechanic_notes")
+    val mechanicNotes: String? = null,
+    @SerialName("mechanic_name")
+    val mechanicName: String? = null,
 )
 
 @Serializable
@@ -135,6 +141,110 @@ data class GarageServiceRecordInsertDto(
     val source: String,
     @SerialName("external_transaction_id")
     val externalTransactionId: String? = null,
+    @SerialName("complaint")
+    val complaint: String? = null,
+    @SerialName("mechanic_notes")
+    val mechanicNotes: String? = null,
+    @SerialName("mechanic_name")
+    val mechanicName: String? = null,
+)
+
+@Serializable
+data class GarageServiceRecordLegacyInsertDto(
+    @SerialName("vehicle_id")
+    val vehicleId: String,
+    @SerialName("service_date")
+    val serviceDate: String,
+    @SerialName("odometer_km")
+    val odometerKm: Int,
+    @SerialName("title")
+    val title: String,
+    @SerialName("workshop_name")
+    val workshopName: String,
+    @SerialName("cost")
+    val cost: Long,
+    @SerialName("notes")
+    val notes: String,
+    @SerialName("source")
+    val source: String,
+    @SerialName("external_transaction_id")
+    val externalTransactionId: String? = null,
+)
+
+@Serializable
+data class GarageServiceRecordBackfillDto(
+    @SerialName("complaint")
+    val complaint: String? = null,
+    @SerialName("mechanic_notes")
+    val mechanicNotes: String? = null,
+    @SerialName("mechanic_name")
+    val mechanicName: String? = null,
+)
+
+@Serializable
+data class RiderWorkOrderDetailDto(
+    @SerialName("transaction_id")
+    val transactionId: String,
+    @SerialName("complaint")
+    val complaint: String? = null,
+    @SerialName("mechanic_notes")
+    val mechanicNotes: String? = null,
+    @SerialName("mechanic_name")
+    val mechanicName: String? = null,
+    @SerialName("updated_at")
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class RiderNextServiceRecommendationRpcDto(
+    @SerialName("work_order_id")
+    val workOrderId: String = "",
+    @SerialName("vehicle_id")
+    val vehicleId: String? = null,
+    @SerialName("workshop_id")
+    val workshopId: String? = null,
+    @SerialName("nopol")
+    val nopol: String? = null,
+    @SerialName("workshop_name")
+    val workshopName: String? = null,
+    @SerialName("mechanic_name")
+    val mechanicName: String? = null,
+    @SerialName("odometer_km")
+    val recordedOdometerKm: Int? = null,
+    @SerialName("next_service_note")
+    val nextServiceNote: String? = null,
+    @SerialName("next_service_km")
+    val nextServiceKm: Int? = null,
+    @SerialName("next_service_date")
+    val nextServiceDate: String? = null,
+    @SerialName("next_service_estimated_price")
+    val nextServiceEstimatedPrice: Long? = null,
+    @SerialName("updated_at")
+    val updatedAt: String? = null,
+)
+
+@Serializable
+data class WorkshopPublicCatalogRpcDto(
+    @SerialName("id")
+    val id: String,
+    @SerialName("workshop_id")
+    val workshopId: String = "",
+    @SerialName("name")
+    val name: String = "Item Bengkel",
+    @SerialName("category")
+    val category: String = "Sparepart",
+    @SerialName("selling_price")
+    val sellingPrice: Long = 0L,
+    @SerialName("stock_qty")
+    val stockQty: Int = 0,
+    @SerialName("stock_status")
+    val stockStatus: String = "AVAILABLE",
+    @SerialName("compatible_vehicle_types")
+    val compatibleVehicleTypes: List<String>? = null,
+    @SerialName("compatible_models")
+    val compatibleModels: String? = null,
+    @SerialName("description")
+    val description: String? = null,
 )
 
 @Serializable
@@ -216,7 +326,122 @@ data class WorkshopTransactionSyncDto(
 }
 
 @Serializable
+data class BookingCartItemDto(
+    @SerialName("id")
+    val id: String? = null,
+    @SerialName("name")
+    val name: String? = null,
+    @SerialName("qty")
+    val qty: Int? = null,
+    @SerialName("price")
+    val price: Long? = null,
+    @SerialName("checked")
+    val checked: Boolean? = null,
+    @SerialName("is_service")
+    val isService: Boolean? = null,
+) {
+    val safeName: String
+        get() = name?.trim().orEmpty()
+
+    val safeQty: Int
+        get() = (qty ?: 1).coerceAtLeast(1)
+
+    val safePrice: Long
+        get() = (price ?: 0L).coerceAtLeast(0L)
+
+    val isChecked: Boolean
+        get() = checked != false
+
+    val isServiceItem: Boolean
+        get() = isService == true
+}
+
+@Serializable
+data class RiderServicedComponentUpdateRpcDto(
+    @SerialName("work_order_id")
+    val workOrderId: String? = null,
+    @SerialName("vehicle_id")
+    val vehicleId: String? = null,
+    @SerialName("transaction_id")
+    val transactionId: String? = null,
+    @SerialName("nopol")
+    val nopol: String? = null,
+    @SerialName("workshop_name")
+    val workshopName: String? = null,
+    @SerialName("mechanic_name")
+    val mechanicName: String? = null,
+    @SerialName("odometer_km")
+    val odometerKm: Int? = null,
+    @SerialName("serviced_components")
+    val servicedComponents: List<String>? = null,
+    @SerialName("booking_items")
+    val bookingItems: List<BookingCartItemDto>? = null,
+    @SerialName("updated_at")
+    val updatedAt: String? = null,
+)
+
+@Serializable
 data class WorkOrderBookingInsertDto(
+    @SerialName("workshop_id")
+    val workshopId: String,
+    @SerialName("nopol")
+    val nopol: String,
+    @SerialName("customer_name")
+    val customerName: String?,
+    @SerialName("whatsapp")
+    val whatsapp: String?,
+    @SerialName("complaint")
+    val complaint: String,
+    @SerialName("status")
+    val status: String = "queued",
+    @SerialName("created_by")
+    val createdBy: String,
+    @SerialName("vehicle_brand")
+    val vehicleBrand: String? = null,
+    @SerialName("vehicle_model")
+    val vehicleModel: String? = null,
+    @SerialName("vehicle_type")
+    val vehicleType: String? = null,
+    @SerialName("odometer_km")
+    val odometerKm: Int? = null,
+    @SerialName("scheduled_date")
+    val scheduledDate: String? = null,
+    @SerialName("scheduled_time")
+    val scheduledTime: String? = null,
+    @SerialName("booking_items")
+    val bookingItems: List<BookingCartItemDto>? = null,
+    @SerialName("estimated_total")
+    val estimatedTotal: Long? = null,
+)
+
+@Serializable
+data class WorkOrderBookingVehicleSnapshotInsertDto(
+    @SerialName("workshop_id")
+    val workshopId: String,
+    @SerialName("nopol")
+    val nopol: String,
+    @SerialName("customer_name")
+    val customerName: String?,
+    @SerialName("whatsapp")
+    val whatsapp: String?,
+    @SerialName("complaint")
+    val complaint: String,
+    @SerialName("status")
+    val status: String = "queued",
+    @SerialName("created_by")
+    val createdBy: String,
+    @SerialName("vehicle_brand")
+    val vehicleBrand: String? = null,
+    @SerialName("vehicle_model")
+    val vehicleModel: String? = null,
+    @SerialName("vehicle_type")
+    val vehicleType: String? = null,
+    @SerialName("odometer_km")
+    val odometerKm: Int? = null,
+)
+
+@Serializable
+data class WorkOrderBookingLegacyInsertDto(
     @SerialName("workshop_id")
     val workshopId: String,
     @SerialName("nopol")
@@ -245,6 +470,12 @@ data class WorkOrderBookingDto(
     val complaint: String = "",
     @SerialName("status")
     val status: String = "queued",
+    @SerialName("transaction_id")
+    val transactionId: String? = null,
+    @SerialName("scheduled_date")
+    val scheduledDate: String? = null,
+    @SerialName("scheduled_time")
+    val scheduledTime: String? = null,
     @SerialName("created_at")
     val createdAt: String? = null,
     @SerialName("workshops")

@@ -13,6 +13,9 @@ abstract class BaseServiceEntry(
     val title: String,
     val cost: Long,
     val notes: String,
+    val complaint: String? = null,
+    val mechanicNotes: String? = null,
+    val mechanicName: String? = null,
 ) {
     abstract val sourceBadgeLabel: String
     abstract val providerLabel: String
@@ -20,7 +23,11 @@ abstract class BaseServiceEntry(
 
     open fun formatSummary(): String = "$title • $odometerKm km"
 
-    open fun hasAdditionalDetails(): Boolean = notes.isNotBlank()
+    open fun hasAdditionalDetails(): Boolean =
+        notes.isNotBlank() ||
+            !complaint.isNullOrBlank() ||
+            !mechanicNotes.isNullOrBlank() ||
+            !mechanicName.isNullOrBlank()
 }
 
 class ManualServiceEntry(
@@ -33,6 +40,9 @@ class ManualServiceEntry(
     notes: String,
     val providerName: String,
     val isWorkshopVisit: Boolean,
+    complaint: String? = null,
+    mechanicNotes: String? = null,
+    mechanicName: String? = null,
 ) : BaseServiceEntry(
     id = id,
     vehicleId = vehicleId,
@@ -41,6 +51,9 @@ class ManualServiceEntry(
     title = title,
     cost = cost,
     notes = notes,
+    complaint = complaint,
+    mechanicNotes = mechanicNotes,
+    mechanicName = mechanicName,
 ) {
     override val sourceBadgeLabel: String
         get() = if (isWorkshopVisit) "Bengkel (Manual)" else "Catatan Manual"
@@ -65,6 +78,9 @@ class WorkshopSyncedServiceEntry(
     notes: String,
     val workshopName: String,
     val externalTransactionId: String,
+    complaint: String? = null,
+    mechanicNotes: String? = null,
+    mechanicName: String? = null,
 ) : BaseServiceEntry(
     id = id,
     vehicleId = vehicleId,
@@ -73,6 +89,9 @@ class WorkshopSyncedServiceEntry(
     title = title,
     cost = cost,
     notes = notes,
+    complaint = complaint,
+    mechanicNotes = mechanicNotes,
+    mechanicName = mechanicName,
 ) {
     override val sourceBadgeLabel: String = "Nota Bengkel"
 
@@ -106,6 +125,9 @@ fun ServiceRecord.toServiceEntry(): BaseServiceEntry =
             notes = notes,
             workshopName = providerName,
             externalTransactionId = externalTransactionId.orEmpty(),
+            complaint = complaint,
+            mechanicNotes = mechanicNotes,
+            mechanicName = mechanicName,
         )
     } else {
         ManualServiceEntry(
@@ -118,5 +140,8 @@ fun ServiceRecord.toServiceEntry(): BaseServiceEntry =
             notes = notes,
             providerName = providerName,
             isWorkshopVisit = isWorkshop,
+            complaint = complaint,
+            mechanicNotes = mechanicNotes,
+            mechanicName = mechanicName,
         )
     }

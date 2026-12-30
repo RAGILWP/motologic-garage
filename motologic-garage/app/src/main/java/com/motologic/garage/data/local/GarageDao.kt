@@ -39,6 +39,9 @@ interface GarageDao {
     @Delete
     suspend fun deleteVehicle(vehicle: VehicleEntity)
 
+    @Query("DELETE FROM cached_vehicles WHERE id = :vehicleId")
+    suspend fun deleteVehicleById(vehicleId: String)
+
     @Query("DELETE FROM cached_vehicles WHERE user_id = :userId")
     suspend fun clearVehiclesForUser(userId: String)
 
@@ -75,8 +78,14 @@ interface GarageDao {
     @Delete
     suspend fun deleteComponent(component: ComponentEntity)
 
+    @Query("DELETE FROM cached_components WHERE id = :componentId")
+    suspend fun deleteComponentById(componentId: String)
+
     @Query("DELETE FROM cached_components WHERE vehicle_id = :vehicleId")
     suspend fun clearComponentsForVehicle(vehicleId: String)
+
+    @Query("DELETE FROM cached_components WHERE vehicle_id = :vehicleId")
+    suspend fun deleteComponentsByVehicleId(vehicleId: String)
 
     @Transaction
     suspend fun replaceComponentsForVehicle(vehicleId: String, components: List<ComponentEntity>) {

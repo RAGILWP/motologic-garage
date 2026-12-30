@@ -5,6 +5,7 @@ import io.github.jan.supabase.auth.SignOutScope
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.auth.providers.builtin.Email
 import io.github.jan.supabase.auth.status.SessionStatus
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import kotlinx.serialization.json.JsonPrimitive
@@ -45,6 +46,8 @@ interface AuthRepository {
         email: String,
         password: String,
     ): AuthSignUpResult
+
+    suspend fun updatePassword(newPassword: String): Result<Unit>
 
     suspend fun signOutSafely()
 }
@@ -133,6 +136,22 @@ class SupabaseAuthRepository : AuthRepository {
             )
         } else {
             AuthSignUpResult.NeedsEmailVerification(email = email)
+        }
+    }
+
+    override suspend fun updatePassword(newPassword: String): Result<Unit> {
+        if (!isConfigured) {
+            return Result.failure(IllegalStateException("Konfigurasi Supabase belum tersedia."))
+        }
+        return try {
+            SupabaseClientProvider.client.auth.updateUser {
+                password = newPassword
+            }
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            Result.failure(e)
         }
     }
 
